@@ -188,6 +188,28 @@ export function TradingViewChart({
                 {smc.summary.activeBullOBs} Bull OB / {smc.summary.activeBearOBs} Bear OB /{' '}
                 {smc.summary.activeFVGs} FVG
               </span>
+              {smc.summary.oteStatus !== 'NONE' ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`font-mono font-semibold tabular-nums ${
+                      smc.summary.oteStatus === 'OTE BUY'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-red-600 dark:text-red-400'
+                    }`}
+                  >
+                    {smc.summary.oteStatus}
+                    {smc.summary.oteSweetSpot ? ` ($${smc.summary.oteSweetSpot.toFixed(2)})` : ''}
+                  </span>
+                </>
+              ) : smc.summary.oteSweetSpot ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums">
+                    OTE 0.705 ${smc.summary.oteSweetSpot.toFixed(2)}
+                  </span>
+                </>
+              ) : null}
             </div>
           )}
         </div>

@@ -153,7 +153,7 @@ export interface SmcLine {
   width: number;
   label?: string;
   labelColor?: string;
-  kind: 'BOS' | 'CHOCH' | 'BSL' | 'SSL' | 'SR' | 'IDM' | 'EQ' | 'SESSION' | 'KEYLEVEL' | 'TRADE';
+  kind: 'BOS' | 'CHOCH' | 'BSL' | 'SSL' | 'SR' | 'IDM' | 'EQ' | 'OTE' | 'SESSION' | 'KEYLEVEL' | 'TRADE';
 }
 
 export interface SmcLabel {
@@ -177,6 +177,7 @@ export interface SmcTradeSignal {
   tp2: number;
   confidence: number;
   reasons: string[];
+  oteSignal?: 'OTE BUY' | 'OTE SELL' | 'NONE';
 }
 
 export interface KeyLevelsInput {
@@ -188,6 +189,12 @@ export interface KeyLevelsInput {
   dailyLow?: number;
   weeklyHigh?: number;
   weeklyLow?: number;
+}
+
+export interface SmcOteZoneInfo {
+  low: number;
+  high: number;
+  sweetSpot: number;
 }
 
 export interface SmcLiveSetup {
@@ -202,6 +209,8 @@ export interface SmcLiveSetup {
   wins: number;
   losses: number;
   qualified75: boolean;
+  oteStatus: 'OTE BUY' | 'OTE SELL' | 'NONE';
+  oteSweetSpot?: number;
 }
 
 export interface SmcOverlayResult {
@@ -219,6 +228,10 @@ export interface SmcOverlayResult {
     activeBSL: number;
     activeSSL: number;
     zonePosition: 'PREMIUM' | 'DISCOUNT' | 'EQUILIBRIUM';
+    oteStatus: 'OTE BUY' | 'OTE SELL' | 'NONE';
+    oteSweetSpot?: number;
+    oteBuyZone?: SmcOteZoneInfo;
+    oteSellZone?: SmcOteZoneInfo;
     latestSignal: SmcTradeSignal | null;
     liveSetup: SmcLiveSetup;
     keyLevels: KeyLevelsInput;
@@ -411,6 +424,7 @@ export function computeSmcOverlay(
         activeBSL: 0,
         activeSSL: 0,
         zonePosition: 'EQUILIBRIUM',
+        oteStatus: 'NONE',
         latestSignal: null,
         liveSetup: {
           bias: 'NEUTRAL',
@@ -424,6 +438,7 @@ export function computeSmcOverlay(
           wins: 0,
           losses: 0,
           qualified75: false,
+          oteStatus: 'NONE',
         },
         keyLevels: externalKeyLevels ?? {},
       },
@@ -1292,9 +1307,20 @@ export function computeSmcOverlay(
       const inDiscount = c.close <= eqPrice;
       const inPremium = c.close >= eqPrice;
 
+      const hasRange = lastSH !== null && lastSL !== null && lastSH > lastSL;
+      const rangeSpan = hasRange ? lastSH! - lastSL! : 0;
+      const oteBuyBot = hasRange ? lastSH! - rangeSpan * settings.oteHi : 0;
+      const oteBuyTop = hasRange ? lastSH! - rangeSpan * settings.oteLo : 0;
+      const oteSellBot = hasRange ? lastSL! + rangeSpan * settings.oteLo : 0;
+      const oteSellTop = hasRange ? lastSL! + rangeSpan * settings.oteHi : 0;
+
+      const inOteBuy = hasRange && c.low <= oteBuyTop && c.high >= oteBuyBot && c.close >= oteBuyBot - atr * 0.25;
+      const inOteSell = hasRange && c.low <= oteSellTop && c.high >= oteSellBot && c.close <= oteSellTop + atr * 0.25;
+
       const scoreDir = (dir: 1 | -1) => {
         let score = 0;
         const reasons: string[] = [];
+        let oteMatched = false;
         if (trend === dir) {
           score += 25;
           reasons.push('Structure Aligned');
@@ -1307,7 +1333,11 @@ export function computeSmcOverlay(
           score += 25;
           reasons.push('OB / FVG Mitigation');
         }
-        if ((dir === 1 && inDiscount) || (dir === -1 && inPremium)) {
+        if ((dir === 1 && inOteBuy) || (dir === -1 && inOteSell)) {
+          score += 20;
+          oteMatched = true;
+          reasons.push(dir === 1 ? 'OTE Buy Zone (0.62–0.79)' : 'OTE Sell Zone (0.62–0.79)');
+        } else if ((dir === 1 && inDiscount) || (dir === -1 && inPremium)) {
           score += 15;
           reasons.push(dir === 1 ? 'Discount Zone' : 'Premium Zone');
         }
@@ -1319,7 +1349,7 @@ export function computeSmcOverlay(
           score += 15;
           reasons.push('Displacement');
         }
-        return { score: Math.min(100, score), reasons };
+        return { score: Math.min(100, score), reasons, oteMatched };
       };
 
       const bullEval = scoreDir(1);
@@ -1339,6 +1369,7 @@ export function computeSmcOverlay(
           tp2: Number((c.close + risk * settings.rr2).toFixed(2)),
           confidence: bullEval.score,
           reasons: bullEval.reasons,
+          oteSignal: bullEval.oteMatched ? 'OTE BUY' : 'NONE',
         });
         lastSignalBar = i;
       } else if (bearEval.score >= settings.minConf && bearEval.score > bullEval.score) {
@@ -1355,6 +1386,7 @@ export function computeSmcOverlay(
           tp2: Number((c.close - risk * settings.rr2).toFixed(2)),
           confidence: bearEval.score,
           reasons: bearEval.reasons,
+          oteSignal: bearEval.oteMatched ? 'OTE SELL' : 'NONE',
         });
         lastSignalBar = i;
       }
@@ -1414,10 +1446,15 @@ export function computeSmcOverlay(
     }
     if (settings.showOTE) {
       const span = lastSH - lastSL;
-      const topOTE =
-        trend === 1 ? lastSH - span * settings.oteLo : lastSL + span * settings.oteHi;
-      const botOTE =
-        trend === 1 ? lastSH - span * settings.oteHi : lastSL + span * settings.oteLo;
+      const isBullOte = trend === 1 || (trend === 0 && candles[n - 1].close <= eq);
+      const topOTE = isBullOte
+        ? lastSH - span * settings.oteLo
+        : lastSL + span * settings.oteHi;
+      const botOTE = isBullOte
+        ? lastSH - span * settings.oteHi
+        : lastSL + span * settings.oteLo;
+      const sweetSpot = isBullOte ? lastSH - span * 0.705 : lastSL + span * 0.705;
+
       boxes.push({
         id: 'ote_zone',
         x1: startX,
@@ -1425,12 +1462,28 @@ export function computeSmcOverlay(
         top: Math.max(topOTE, botOTE),
         bot: Math.min(topOTE, botOTE),
         extendRight: true,
-        color: C.ote,
-        borderColor: C.oteBorder,
+        color: isBullOte ? 'rgba(16, 185, 129, 0.14)' : 'rgba(244, 63, 94, 0.14)',
+        borderColor: isBullOte ? 'rgba(16, 185, 129, 0.60)' : 'rgba(244, 63, 94, 0.60)',
         borderStyle: 'dotted',
-        text: `OTE (${settings.oteLo}–${settings.oteHi})`,
-        textColor: '#facc15',
+        text: isBullOte
+          ? `OTE Buy (${settings.oteLo}–${settings.oteHi})`
+          : `OTE Sell (${settings.oteLo}–${settings.oteHi})`,
+        textColor: isBullOte ? '#34d399' : '#fb7185',
         textAlign: 'right',
+        kind: 'OTE',
+      });
+
+      lines.push({
+        id: 'ote_sweet_spot',
+        x1: startX,
+        x2: n - 1,
+        y: Number(sweetSpot.toFixed(2)),
+        extendRight: true,
+        color: '#facc15',
+        style: 'dashed',
+        width: 1.25,
+        label: `${isBullOte ? 'OTE Buy' : 'OTE Sell'} 0.705 · ${sweetSpot.toFixed(2)}`,
+        labelColor: '#facc15',
         kind: 'OTE',
       });
     }
@@ -1701,11 +1754,17 @@ export function computeSmcOverlay(
 
   // Latest SMC Signal Lines (Entry, SL, TP1, TP2) + Signal Markers
   for (const sig of signals.slice(-3)) {
+    const sigTitle =
+      sig.oteSignal && sig.oteSignal !== 'NONE'
+        ? sig.oteSignal
+        : sig.dir === 1
+        ? 'BUY'
+        : 'SELL';
     labels.push({
       id: `sig_lbl_${sig.barIndex}`,
       x: sig.barIndex,
       y: sig.dir === 1 ? candles[sig.barIndex].low : candles[sig.barIndex].high,
-      text: `${sig.dir === 1 ? 'BUY' : 'SELL'} ${sig.confidence}%`,
+      text: `${sigTitle} ${sig.confidence}%`,
       position: sig.dir === 1 ? 'below' : 'above',
       color: '#ffffff',
       bgColor: sig.dir === 1 ? '#00c853' : '#ff1744',
@@ -1817,8 +1876,9 @@ export function computeSmcOverlay(
   const resolvedTotal = wins + losses;
   const winRatePct = resolvedTotal > 0 ? Math.round((wins / resolvedTotal) * 100) : 0;
 
-  // Evaluate current bar live setup for multi-timeframe table
+  // Evaluate current bar live setup & OTE Buy/Sell status for multi-timeframe table
   const lastIdx = n - 1;
+  const lastBar = candles[lastIdx];
   const lastAtr = Math.max(atrs[lastIdx], 0.5);
   const lastBias =
     ema21[lastIdx] > ema50[lastIdx] && lastClose > ema21[lastIdx] && rsi14[lastIdx] > 50
@@ -1826,6 +1886,34 @@ export function computeSmcOverlay(
       : ema21[lastIdx] < ema50[lastIdx] && lastClose < ema21[lastIdx] && rsi14[lastIdx] < 50
       ? -1
       : 0;
+
+  const hasLiveRange = lastSH !== null && lastSL !== null && lastSH > lastSL;
+  const liveSpan = hasLiveRange ? lastSH! - lastSL! : 0;
+  const oteBuyZone: SmcOteZoneInfo | undefined = hasLiveRange
+    ? {
+        low: Number((lastSH! - liveSpan * settings.oteHi).toFixed(2)),
+        high: Number((lastSH! - liveSpan * settings.oteLo).toFixed(2)),
+        sweetSpot: Number((lastSH! - liveSpan * 0.705).toFixed(2)),
+      }
+    : undefined;
+  const oteSellZone: SmcOteZoneInfo | undefined = hasLiveRange
+    ? {
+        low: Number((lastSL! + liveSpan * settings.oteLo).toFixed(2)),
+        high: Number((lastSL! + liveSpan * settings.oteHi).toFixed(2)),
+        sweetSpot: Number((lastSL! + liveSpan * 0.705).toFixed(2)),
+      }
+    : undefined;
+
+  const inLiveOteBuy =
+    Boolean(oteBuyZone) &&
+    lastBar.low <= oteBuyZone!.high &&
+    lastBar.high >= oteBuyZone!.low &&
+    lastClose >= oteBuyZone!.low - lastAtr * 0.25;
+  const inLiveOteSell =
+    Boolean(oteSellZone) &&
+    lastBar.low <= oteSellZone!.high &&
+    lastBar.high >= oteSellZone!.low &&
+    lastClose <= oteSellZone!.high + lastAtr * 0.25;
 
   const evalDirScore = (dir: 1 | -1) => {
     let score = 0;
@@ -1841,7 +1929,9 @@ export function computeSmcOverlay(
         return eff === dir && Math.abs(lastClose - (g.top + g.bot) / 2) <= lastAtr * 1.8;
       });
     if (nearZone) score += 25;
-    if ((dir === 1 && zonePosition === 'DISCOUNT') || (dir === -1 && zonePosition === 'PREMIUM')) {
+    if ((dir === 1 && inLiveOteBuy) || (dir === -1 && inLiveOteSell)) {
+      score += 20;
+    } else if ((dir === 1 && zonePosition === 'DISCOUNT') || (dir === -1 && zonePosition === 'PREMIUM')) {
       score += 15;
     }
     if (lastSweepDir === dir && lastIdx - lastSweepIdx <= 10) score += 15;
@@ -1864,6 +1954,26 @@ export function computeSmcOverlay(
       ? 1
       : -1;
   const liveConf = Math.max(bScore, sScore);
+
+  const liveOteStatus: 'OTE BUY' | 'OTE SELL' | 'NONE' =
+    liveDir === 1 && inLiveOteBuy
+      ? 'OTE BUY'
+      : liveDir === -1 && inLiveOteSell
+      ? 'OTE SELL'
+      : inLiveOteBuy && !inLiveOteSell
+      ? 'OTE BUY'
+      : inLiveOteSell && !inLiveOteBuy
+      ? 'OTE SELL'
+      : 'NONE';
+
+  const activeOteSweetSpot =
+    liveOteStatus === 'OTE BUY'
+      ? oteBuyZone?.sweetSpot
+      : liveOteStatus === 'OTE SELL'
+      ? oteSellZone?.sweetSpot
+      : liveDir === 1
+      ? oteBuyZone?.sweetSpot
+      : oteSellZone?.sweetSpot;
 
   const recent5 = candles.slice(Math.max(0, n - 5));
   const swingLow5 = Math.min(...recent5.map((x) => x.low));
@@ -1904,6 +2014,10 @@ export function computeSmcOverlay(
       activeBSL: bsl.length,
       activeSSL: ssl.length,
       zonePosition,
+      oteStatus: liveOteStatus,
+      oteSweetSpot: activeOteSweetSpot,
+      oteBuyZone,
+      oteSellZone,
       latestSignal,
       liveSetup: {
         bias: setupBias,
@@ -1917,6 +2031,8 @@ export function computeSmcOverlay(
         wins,
         losses,
         qualified75,
+        oteStatus: liveOteStatus,
+        oteSweetSpot: activeOteSweetSpot,
       },
       keyLevels,
     },

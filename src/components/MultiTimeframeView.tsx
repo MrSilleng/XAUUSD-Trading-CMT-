@@ -16,11 +16,14 @@ export function MultiTimeframeView({
   onLoadToCalculator,
   compact = false,
 }: MultiTimeframeViewProps) {
-  const [only75Plus, setOnly75Plus] = useState<boolean>(false);
+  const [filterMode, setFilterMode] = useState<'all' | '75plus' | 'ote'>('all');
 
   const bullishCount = timeframes.filter((t) => t.smcBias === 'BULLISH').length;
   const bearishCount = timeframes.filter((t) => t.smcBias === 'BEARISH').length;
   const qualifiedCount = timeframes.filter((t) => t.confirmationPct >= 75).length;
+  const oteCount = timeframes.filter(
+    (t) => t.oteStatus === 'OTE BUY' || t.oteStatus === 'OTE SELL'
+  ).length;
 
   const consensus =
     bullishCount > bearishCount
@@ -29,9 +32,12 @@ export function MultiTimeframeView({
       ? 'Bearish Alignment'
       : 'Balanced / Mixed';
 
-  const displayed = only75Plus
-    ? timeframes.filter((t) => t.confirmationPct >= 75)
-    : timeframes;
+  const displayed =
+    filterMode === '75plus'
+      ? timeframes.filter((t) => t.confirmationPct >= 75)
+      : filterMode === 'ote'
+      ? timeframes.filter((t) => t.oteStatus === 'OTE BUY' || t.oteStatus === 'OTE SELL')
+      : timeframes;
 
   return (
     <section
@@ -44,7 +50,7 @@ export function MultiTimeframeView({
             All-Timeframe Signal & Confirmation Matrix
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Live Bullish / Bearish bias, Entry, Stop Loss, Take Profit, Confirmation %, and historical TP1 Win Rate across all timeframes
+            Live Bullish / Bearish bias, OTE Buy/Sell (0.62–0.79), Entry, Stop Loss, Take Profit, Confirmation %, and historical TP1 Win Rate
           </p>
         </div>
 
@@ -64,20 +70,20 @@ export function MultiTimeframeView({
             </span>{' '}
             <span className="text-slate-400">·</span>{' '}
             <span className="font-mono tabular-nums">
-              {bullishCount} Bullish / {bearishCount} Bearish · {qualifiedCount}/{timeframes.length} ≥75%
+              {bullishCount} Bull / {bearishCount} Bear · {qualifiedCount}/{timeframes.length} ≥75% · {oteCount} OTE
             </span>
           </div>
 
           <div
             role="group"
-            aria-label="Filter setups by 75% confirmation threshold"
+            aria-label="Filter setups by confirmation or OTE zone"
             className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-md border border-slate-200 dark:border-slate-800"
           >
             <button
               type="button"
-              onClick={() => setOnly75Plus(false)}
+              onClick={() => setFilterMode('all')}
               className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                !only75Plus
+                filterMode === 'all'
                   ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
@@ -86,14 +92,25 @@ export function MultiTimeframeView({
             </button>
             <button
               type="button"
-              onClick={() => setOnly75Plus(true)}
+              onClick={() => setFilterMode('75plus')}
               className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                only75Plus
+                filterMode === '75plus'
                   ? 'bg-amber-600 text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               ≥ 75% Only
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('ote')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                filterMode === 'ote'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              OTE Buy/Sell
             </button>
           </div>
         </div>
@@ -106,10 +123,12 @@ export function MultiTimeframeView({
       ) : displayed.length === 0 ? (
         <div className="p-8 text-center space-y-2">
           <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-            No timeframe currently meets the ≥ 75% confirmation threshold
+            {filterMode === 'ote'
+              ? 'No timeframe is currently inside an OTE Buy or OTE Sell zone'
+              : 'No timeframe currently meets the ≥ 75% confirmation threshold'}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Switch to All Timeframes to inspect current Bullish/Bearish bias and live confluence scores below 75%.
+            Switch to All Timeframes to inspect current Bullish/Bearish bias, 0.705 OTE targets, and live confluence scores.
           </p>
         </div>
       ) : (
@@ -120,6 +139,7 @@ export function MultiTimeframeView({
                 <th className="px-4 font-medium">TF</th>
                 <th className="px-4 font-medium">Direction</th>
                 <th className="px-4 font-medium">Signal</th>
+                <th className="px-4 font-medium">OTE (0.62–0.79)</th>
                 <th className="px-4 font-medium text-right">Entry Price</th>
                 <th className="px-4 font-medium text-right">Stop Loss</th>
                 <th className="px-4 font-medium text-right">TP1</th>
@@ -137,6 +157,7 @@ export function MultiTimeframeView({
                 const totalTrades = tf.wins + tf.losses;
                 const meets75Conf = tf.confirmationPct >= 75;
                 const meets75Win = totalTrades > 0 ? tf.winRatePct >= 75 : false;
+                const oteStatus = tf.oteStatus ?? 'NONE';
 
                 return (
                   <tr
@@ -169,6 +190,23 @@ export function MultiTimeframeView({
                       }`}
                     >
                       {tf.signalAction === 'NEUTRAL' ? 'WAIT (<75%)' : tf.signalAction}
+                    </td>
+                    <td className="px-4 font-mono tabular-nums whitespace-nowrap">
+                      {oteStatus === 'OTE BUY' ? (
+                        <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                          OTE BUY{tf.oteSweetSpot ? ` · $${tf.oteSweetSpot.toFixed(2)}` : ''}
+                        </span>
+                      ) : oteStatus === 'OTE SELL' ? (
+                        <span className="font-semibold text-red-600 dark:text-red-400">
+                          OTE SELL{tf.oteSweetSpot ? ` · $${tf.oteSweetSpot.toFixed(2)}` : ''}
+                        </span>
+                      ) : tf.oteSweetSpot ? (
+                        <span className="text-slate-500 dark:text-slate-400">
+                          0.705 ${tf.oteSweetSpot.toFixed(2)}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
                     </td>
                     <td className="px-4 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
                       ${tf.entryPrice.toFixed(2)}

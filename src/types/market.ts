@@ -71,6 +71,8 @@ export interface TimeframeSnapshot {
   wins: number;
   losses: number;
   qualified75: boolean;
+  oteStatus?: 'OTE BUY' | 'OTE SELL' | 'NONE';
+  oteSweetSpot?: number;
 }
 
 export interface KeyLevelsSnapshot {

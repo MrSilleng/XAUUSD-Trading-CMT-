@@ -487,6 +487,8 @@ async function buildMarketSnapshot(timeframe: TimeframeKey): Promise<MarketSnaps
       wins: live.wins,
       losses: live.losses,
       qualified75: live.qualified75,
+      oteStatus: live.oteStatus,
+      oteSweetSpot: live.oteSweetSpot,
     };
   };
 
@@ -652,7 +654,7 @@ MULTI-TIMEFRAME ALIGNMENT:
 ${snapshot.timeframes
   .map(
     (tf) =>
-      `- ${tf.timeframe}: Price $${tf.price}, EMA20 $${tf.ema20}, EMA50 $${tf.ema50}, RSI ${tf.rsi14}, MACD Hist ${tf.macdHistogram}, Bias ${tf.bias}`
+      `- ${tf.timeframe}: Price $${tf.price}, EMA20 $${tf.ema20}, EMA50 $${tf.ema50}, RSI ${tf.rsi14}, MACD Hist ${tf.macdHistogram}, Bias ${tf.bias}, OTE ${tf.oteStatus ?? 'NONE'}${tf.oteSweetSpot ? ` (0.705 $${tf.oteSweetSpot})` : ''}`
   )
   .join('\n')}
 

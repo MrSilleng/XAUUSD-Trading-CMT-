@@ -267,6 +267,7 @@ export default function App() {
       const smcLines: string[] = [
         `SMC Structure Bias: ${s.trendLabel}`,
         `Dealing Range Zone: ${s.zonePosition}`,
+        `OTE Status: ${s.oteStatus}${s.oteSweetSpot ? ` (0.705 Sweet Spot $${s.oteSweetSpot.toFixed(2)})` : ''}`,
         `Active Order Blocks: ${s.activeBullOBs} Bullish, ${s.activeBearOBs} Bearish`,
         `Active FVGs: ${s.activeFVGs}`,
         `Active Liquidity Levels: ${s.activeBSL} BSL, ${s.activeSSL} SSL`,
