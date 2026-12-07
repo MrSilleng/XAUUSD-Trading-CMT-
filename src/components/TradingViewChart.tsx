@@ -3,7 +3,9 @@ import { BarChart3, Layers } from 'lucide-react';
 import type {
   AISignalResponse,
   Candle,
+  OrderFlowSummary,
   TimeframeKey,
+  TradeOrder,
   TradingViewFeedSymbol,
 } from '../types/market';
 import type { SmcOverlayResult, SmcSettings } from '../lib/smcEngine';
@@ -20,6 +22,8 @@ interface TradingViewChartProps {
   smcSettings: SmcSettings;
   onSmcSettingsChange: (next: SmcSettings) => void;
   activeSignal: AISignalResponse | null;
+  orders?: TradeOrder[];
+  orderFlow?: OrderFlowSummary;
 }
 
 const TV_INTERVAL_MAP: Record<TimeframeKey, string> = {
@@ -60,6 +64,8 @@ export function TradingViewChart({
   smcSettings,
   onSmcSettingsChange,
   activeSignal,
+  orders = [],
+  orderFlow,
 }: TradingViewChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [chartMode, setChartMode] = useState<'smc' | 'tradingview'>('smc');
@@ -123,25 +129,21 @@ export function TradingViewChart({
       {/* Chart Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
         <div className="flex flex-wrap items-center gap-3">
-          {chartMode === 'tradingview' && (
-            <>
-              <label htmlFor="tv-feed-select" className="sr-only">
-                TradingView Symbol Feed
-              </label>
-              <select
-                id="tv-feed-select"
-                value={tvSymbol}
-                onChange={(e) => onTvSymbolChange(e.target.value as TradingViewFeedSymbol)}
-                className="h-9 px-3 text-xs font-medium bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
-              >
-                {FEED_SYMBOLS.map((feed) => (
-                  <option key={feed.value} value={feed.value}>
-                    {feed.label}
-                  </option>
-                ))}
-              </select>
-            </>
-          )}
+          <label htmlFor="tv-feed-select" className="sr-only">
+            TradingView Symbol Feed
+          </label>
+          <select
+            id="tv-feed-select"
+            value={tvSymbol}
+            onChange={(e) => onTvSymbolChange(e.target.value as TradingViewFeedSymbol)}
+            className="h-9 px-3 text-xs font-medium bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+          >
+            {FEED_SYMBOLS.map((feed) => (
+              <option key={feed.value} value={feed.value}>
+                {feed.label}
+              </option>
+            ))}
+          </select>
 
           <div
             role="group"
@@ -258,6 +260,9 @@ export function TradingViewChart({
             settings={smcSettings}
             onSettingsChange={onSmcSettingsChange}
             activeAiSignal={activeSignal}
+            orders={orders}
+            orderFlow={orderFlow}
+            tvSymbol={tvSymbol}
           />
         ) : (
           <>

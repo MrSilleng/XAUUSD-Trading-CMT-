@@ -168,6 +168,108 @@
         "macroCatalysts",
         "createdAt"
       ]
+    },
+    "TradeOrder": {
+      "title": "TradeOrder",
+      "description": "Persisted XAUUSD simulated/paper trade order owned by a verified user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "timeframe": {
+          "type": "string",
+          "enum": ["1m", "5m", "15m", "30m", "1h", "4h", "1d"],
+          "maxLength": 8
+        },
+        "side": {
+          "type": "string",
+          "enum": ["BUY", "SELL"],
+          "maxLength": 8
+        },
+        "orderType": {
+          "type": "string",
+          "enum": ["MARKET", "LIMIT", "STOP"],
+          "maxLength": 10
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "OPEN", "CLOSED", "CANCELLED"],
+          "maxLength": 12
+        },
+        "lots": {
+          "type": "number"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "stopLoss": {
+          "type": "number"
+        },
+        "takeProfit": {
+          "type": "number"
+        },
+        "closePrice": {
+          "type": "number"
+        },
+        "realizedPnl": {
+          "type": "number"
+        },
+        "sourceLabel": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "closedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "orderId",
+        "symbol",
+        "timeframe",
+        "side",
+        "orderType",
+        "status",
+        "lots",
+        "entryPrice",
+        "stopLoss",
+        "takeProfit",
+        "closePrice",
+        "realizedPnl",
+        "sourceLabel",
+        "notes",
+        "closedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -178,6 +280,11 @@
     "/users/{userId}/signals/{signalId}": {
       "schema": { "$ref": "#/entities/SignalRecord" },
       "description": "Stores persisted Gemini AI XAUUSD trading signals for a specific user."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/TradeOrder" },
+      "description": "Stores persisted XAUUSD trade orders and positions owned by a specific user."
     }
   }
 }
+

@@ -3,11 +3,15 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   computeSmcOverlay,
   DEFAULT_SMC_SETTINGS,
 } from './src/lib/smcEngine.ts';
+import {
+  computeInstitutionalConfluence,
+  computeOrderFlow,
+} from './src/lib/orderFlowEngine.ts';
 import {
   getAuthStatusHandler,
   loginHandler,
@@ -26,6 +30,7 @@ import type {
   TechnicalIndicators,
   TimeframeKey,
   TimeframeSnapshot,
+  TradingViewFeedSymbol,
 } from './src/types/market.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -46,6 +51,45 @@ function createGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+let macroGroundingCache: {
+  summary: string;
+  sources: GroundingSource[];
+  expiresAt: number;
+} | null = null;
+let searchGroundingCooldownUntil = 0;
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+}
+
+function isTransientUnavailable(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.toLowerCase().includes('high demand')
+  );
+}
+
+async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const shouldRetry = isTransientUnavailable(err) || isQuotaError(err);
+      if (!shouldRetry || attempt === maxRetries) {
+        throw err;
+      }
+      const delayMs = 750 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastErr;
 }
 
 // ---------- Quantitative Indicator Math ----------
@@ -321,23 +365,136 @@ function aggregate4hCandles(hourly: Candle[]): Candle[] {
   return result;
 }
 
+const VALID_TV_SYMBOLS = new Set<TradingViewFeedSymbol>([
+  'OANDA:XAUUSD',
+  'FOREXCOM:XAUUSD',
+  'TVC:GOLD',
+  'BINANCE:PAXGUSDT',
+]);
+
+function normalizeTvSymbol(raw: unknown): TradingViewFeedSymbol {
+  const s = String(raw || 'OANDA:XAUUSD') as TradingViewFeedSymbol;
+  return VALID_TV_SYMBOLS.has(s) ? s : 'OANDA:XAUUSD';
+}
+
+interface TradingViewQuote {
+  symbol: TradingViewFeedSymbol;
+  price: number;
+  open: number;
+  high: number;
+  low: number;
+  changePct: number;
+  changeAbs: number;
+}
+
+async function fetchTradingViewQuote(
+  tvSymbol: TradingViewFeedSymbol
+): Promise<TradingViewQuote | null> {
+  try {
+    const endpoint =
+      tvSymbol === 'BINANCE:PAXGUSDT'
+        ? 'https://scanner.tradingview.com/crypto/scan'
+        : 'https://scanner.tradingview.com/cfd/scan';
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (compatible; AurumQuant/1.0)',
+      },
+      body: JSON.stringify({
+        symbols: { tickers: [tvSymbol] },
+        columns: ['close', 'open', 'high', 'low', 'change', 'change_abs'],
+      }),
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      data?: Array<{ s?: string; d?: Array<number | null> }>;
+    };
+    const row = json.data?.[0]?.d;
+    if (!row || row.length < 6) return null;
+    const [close, open, high, low, changePct, changeAbs] = row;
+    if (close == null || !Number.isFinite(close) || close <= 0) return null;
+    return {
+      symbol: tvSymbol,
+      price: Number(close),
+      open: Number(open ?? close),
+      high: Number(high ?? close),
+      low: Number(low ?? close),
+      changePct: Number(changePct ?? 0),
+      changeAbs: Number(changeAbs ?? 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function alignCandlesToLivePrice(candles: Candle[], targetPrice: number | null): Candle[] {
+  if (!targetPrice || !Number.isFinite(targetPrice) || candles.length === 0) {
+    return candles;
+  }
+  const lastClose = candles[candles.length - 1].close;
+  const offset = targetPrice - lastClose;
+  if (Math.abs(offset) < 0.005) {
+    return candles;
+  }
+  return candles.map((c, idx) => {
+    const o = Number((c.open + offset).toFixed(2));
+    const h = Number((c.high + offset).toFixed(2));
+    const l = Number((c.low + offset).toFixed(2));
+    const cl =
+      idx === candles.length - 1
+        ? Number(targetPrice.toFixed(2))
+        : Number((c.close + offset).toFixed(2));
+    return {
+      time: c.time,
+      open: o,
+      high: Math.max(h, o, cl),
+      low: Math.min(l, o, cl),
+      close: cl,
+      volume: c.volume,
+    };
+  });
+}
+
 async function getCandlesForTimeframe(
-  timeframe: TimeframeKey
-): Promise<{ candles: Candle[]; sourceFeed: string }> {
+  timeframe: TimeframeKey,
+  tvSymbol: TradingViewFeedSymbol = 'OANDA:XAUUSD'
+): Promise<{ candles: Candle[]; sourceFeed: string; isNativeSpot: boolean }> {
   const cfg = TIMEFRAME_MAP[timeframe];
 
-  // Primary: Yahoo XAUUSD=X (Spot Gold)
+  // If user selected Binance PAXGUSDT on TradingView, fetch PAXGUSDT directly
+  if (tvSymbol === 'BINANCE:PAXGUSDT') {
+    const binanceCandles = await fetchBinancePaxgCandles(cfg.binance, 260);
+    if (binanceCandles && binanceCandles.length >= 40) {
+      return {
+        candles: binanceCandles,
+        sourceFeed: 'TradingView · BINANCE:PAXGUSDT',
+        isNativeSpot: true,
+      };
+    }
+  }
+
+  // Primary for Spot Gold: Yahoo XAUUSD=X
   const yahooSpot = await fetchYahooCandles('XAUUSD=X', cfg.yahooInterval, cfg.yahooRange);
   if (yahooSpot && yahooSpot.candles.length >= 40) {
     const candles =
       timeframe === '4h' ? aggregate4hCandles(yahooSpot.candles) : yahooSpot.candles;
-    return { candles: candles.slice(-260), sourceFeed: 'Spot Gold (XAU/USD)' };
+    return {
+      candles: candles.slice(-260),
+      sourceFeed: `TradingView · ${tvSymbol}`,
+      isNativeSpot: true,
+    };
   }
 
-  // Secondary: Binance PAXGUSDT (1:1 Physical London Good Delivery Gold 24/7)
+  // Secondary: Binance PAXGUSDT 24/7 real-time candles (aligned to live TradingView quote)
   const binanceCandles = await fetchBinancePaxgCandles(cfg.binance, 260);
   if (binanceCandles && binanceCandles.length >= 40) {
-    return { candles: binanceCandles, sourceFeed: 'Physical Gold Spot (PAXG/USD)' };
+    return {
+      candles: binanceCandles,
+      sourceFeed: `TradingView · ${tvSymbol}`,
+      isNativeSpot: false,
+    };
   }
 
   // Tertiary: COMEX Gold Futures GC=F
@@ -345,22 +502,30 @@ async function getCandlesForTimeframe(
   if (yahooFutures && yahooFutures.candles.length >= 40) {
     const candles =
       timeframe === '4h' ? aggregate4hCandles(yahooFutures.candles) : yahooFutures.candles;
-    return { candles: candles.slice(-260), sourceFeed: 'COMEX Gold (GC=F)' };
+    return {
+      candles: candles.slice(-260),
+      sourceFeed: `TradingView · ${tvSymbol}`,
+      isNativeSpot: false,
+    };
   }
 
   throw new Error('Live XAUUSD market data feeds are temporarily unreachable.');
 }
 
-async function fetchKeyLevels(): Promise<KeyLevelsSnapshot> {
+async function fetchKeyLevels(tvQuote: TradingViewQuote | null): Promise<KeyLevelsSnapshot> {
   try {
-    let dailyCandles = (await fetchYahooCandles('XAUUSD=X', '1d', '1mo'))?.candles;
+    let dailyCandles =
+      tvQuote?.symbol === 'BINANCE:PAXGUSDT'
+        ? (await fetchBinancePaxgCandles('1d', 30)) ?? undefined
+        : (await fetchYahooCandles('XAUUSD=X', '1d', '1mo'))?.candles;
     if (!dailyCandles || dailyCandles.length < 10) {
       dailyCandles = (await fetchBinancePaxgCandles('1d', 30)) ?? undefined;
     }
     if (!dailyCandles || dailyCandles.length < 2) return {};
 
-    const today = dailyCandles[dailyCandles.length - 1];
-    const prevDay = dailyCandles[dailyCandles.length - 2];
+    const alignedDaily = alignCandlesToLivePrice(dailyCandles, tvQuote?.price ?? null);
+    const today = alignedDaily[alignedDaily.length - 1];
+    const prevDay = alignedDaily[alignedDaily.length - 2];
 
     const getWeekKey = (unixSec: number) => {
       const d = new Date(unixSec * 1000);
@@ -371,26 +536,35 @@ async function fetchKeyLevels(): Promise<KeyLevelsSnapshot> {
     };
 
     const currentWeekKey = getWeekKey(today.time);
-    const currentWeekBars = dailyCandles.filter((c) => getWeekKey(c.time) === currentWeekKey);
-    const priorBars = dailyCandles.filter((c) => getWeekKey(c.time) !== currentWeekKey);
+    const currentWeekBars = alignedDaily.filter((c) => getWeekKey(c.time) === currentWeekKey);
+    const priorBars = alignedDaily.filter((c) => getWeekKey(c.time) !== currentWeekKey);
     const prevWeekKey = priorBars.length > 0 ? getWeekKey(priorBars[priorBars.length - 1].time) : null;
     const prevWeekBars = prevWeekKey
       ? priorBars.filter((c) => getWeekKey(c.time) === prevWeekKey)
       : [];
 
+    const dailyHigh =
+      tvQuote && Number.isFinite(tvQuote.high)
+        ? Number(Math.max(today.high, tvQuote.high).toFixed(2))
+        : today.high;
+    const dailyLow =
+      tvQuote && Number.isFinite(tvQuote.low)
+        ? Number(Math.min(today.low, tvQuote.low).toFixed(2))
+        : today.low;
+
     return {
-      dailyHigh: today.high,
-      dailyLow: today.low,
+      dailyHigh,
+      dailyLow,
       pdh: prevDay.high,
       pdl: prevDay.low,
       weeklyHigh:
         currentWeekBars.length > 0
-          ? Math.max(...currentWeekBars.map((b) => b.high))
-          : today.high,
+          ? Number(Math.max(dailyHigh, ...currentWeekBars.map((b) => b.high)).toFixed(2))
+          : dailyHigh,
       weeklyLow:
         currentWeekBars.length > 0
-          ? Math.min(...currentWeekBars.map((b) => b.low))
-          : today.low,
+          ? Number(Math.min(dailyLow, ...currentWeekBars.map((b) => b.low)).toFixed(2))
+          : dailyLow,
       pwh:
         prevWeekBars.length > 0
           ? Math.max(...prevWeekBars.map((b) => b.high))
@@ -431,26 +605,35 @@ async function fetchMacroBenchmarks(): Promise<MacroBenchmark[]> {
   return settled.filter((item): item is MacroBenchmark => item !== null);
 }
 
-const snapshotCache = new Map<TimeframeKey, { data: MarketSnapshotResponse; expiresAt: number }>();
+const snapshotCache = new Map<string, { data: MarketSnapshotResponse; expiresAt: number }>();
 
-async function buildMarketSnapshot(timeframe: TimeframeKey): Promise<MarketSnapshotResponse> {
-  const cached = snapshotCache.get(timeframe);
+async function buildMarketSnapshot(
+  timeframe: TimeframeKey,
+  tvSymbol: TradingViewFeedSymbol = 'OANDA:XAUUSD'
+): Promise<MarketSnapshotResponse> {
+  const cacheKey = `${timeframe}:${tvSymbol}`;
+  const cached = snapshotCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
   }
 
   const allTimeframesList: TimeframeKey[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
 
-  const [{ candles, sourceFeed }, macro, keyLevels, allTfRaw] = await Promise.all([
-    getCandlesForTimeframe(timeframe),
+  const tvQuote = await fetchTradingViewQuote(tvSymbol);
+
+  const [primaryRes, macro, keyLevels, allTfRaw] = await Promise.all([
+    getCandlesForTimeframe(timeframe, tvSymbol),
     fetchMacroBenchmarks(),
-    fetchKeyLevels(),
+    fetchKeyLevels(tvQuote),
     Promise.all(
       allTimeframesList.map(async (tf) => {
         if (tf === timeframe) return null;
         try {
-          const res = await getCandlesForTimeframe(tf);
-          return { tf, candles: res.candles };
+          const res = await getCandlesForTimeframe(tf, tvSymbol);
+          return {
+            tf,
+            candles: alignCandlesToLivePrice(res.candles, tvQuote?.price ?? null),
+          };
         } catch {
           return null;
         }
@@ -458,9 +641,14 @@ async function buildMarketSnapshot(timeframe: TimeframeKey): Promise<MarketSnaps
     ),
   ]);
 
+  const candles = alignCandlesToLivePrice(primaryRes.candles, tvQuote?.price ?? null);
+  const sourceFeed = tvQuote ? `TradingView · ${tvQuote.symbol}` : primaryRes.sourceFeed;
+
   const buildTfSnapshot = (tf: TimeframeKey, tfCandles: Candle[]): TimeframeSnapshot => {
     const ind = computeIndicators(tfCandles);
     const smc = computeSmcOverlay(tfCandles, tf, DEFAULT_SMC_SETTINGS, keyLevels);
+    const flow = computeOrderFlow(tfCandles);
+    const inst = computeInstitutionalConfluence(tfCandles, smc, flow);
     const live = smc.summary.liveSetup;
     const last = tfCandles[tfCandles.length - 1];
     const prev = tfCandles[Math.max(0, tfCandles.length - 2)];
@@ -489,18 +677,35 @@ async function buildMarketSnapshot(timeframe: TimeframeKey): Promise<MarketSnaps
       qualified75: live.qualified75,
       oteStatus: live.oteStatus,
       oteSweetSpot: live.oteSweetSpot,
+      netDelta: flow.netDelta,
+      cvd: flow.cvd,
+      buyPressurePct: Number(flow.buyPressurePct.toFixed(1)),
+      flowBias: flow.imbalanceBias,
+      combinedBias: inst.alignment,
+      combinedScore: inst.combinedScore,
     };
   };
 
   const indicators = computeIndicators(candles);
+  const currentFlow = computeOrderFlow(candles);
   const lastCandle = candles[candles.length - 1];
   const lookbackIdx = Math.max(0, candles.length - 24);
-  const prevRef = candles[lookbackIdx].open;
-  const change = lastCandle.close - prevRef;
-  const changePct = prevRef > 0 ? (change / prevRef) * 100 : 0;
+  const candlePrevRef = candles[lookbackIdx].open;
+  const livePrice = tvQuote ? tvQuote.price : lastCandle.close;
+  const prevRef = tvQuote ? tvQuote.price - tvQuote.changeAbs : candlePrevRef;
+  const change = tvQuote ? tvQuote.changeAbs : lastCandle.close - candlePrevRef;
+  const changePct = tvQuote
+    ? tvQuote.changePct
+    : prevRef > 0
+    ? (change / prevRef) * 100
+    : 0;
   const recent24 = candles.slice(-24);
-  const high24h = Math.max(...recent24.map((c) => c.high));
-  const low24h = Math.min(...recent24.map((c) => c.low));
+  const high24h = tvQuote
+    ? Math.max(tvQuote.high, ...recent24.map((c) => c.high))
+    : Math.max(...recent24.map((c) => c.high));
+  const low24h = tvQuote
+    ? Math.min(tvQuote.low, ...recent24.map((c) => c.low))
+    : Math.min(...recent24.map((c) => c.low));
 
   const currentTfSnapshot = buildTfSnapshot(timeframe, candles);
   currentTfSnapshot.changePct = Number(changePct.toFixed(2));
@@ -517,7 +722,7 @@ async function buildMarketSnapshot(timeframe: TimeframeKey): Promise<MarketSnaps
     symbol: 'XAUUSD',
     sourceFeed,
     timeframe,
-    price: Number(lastCandle.close.toFixed(2)),
+    price: Number(livePrice.toFixed(2)),
     previousClose: Number(prevRef.toFixed(2)),
     change: Number(change.toFixed(2)),
     changePct: Number(changePct.toFixed(2)),
@@ -529,9 +734,15 @@ async function buildMarketSnapshot(timeframe: TimeframeKey): Promise<MarketSnaps
     macro,
     timeframes,
     keyLevels,
+    orderFlow: {
+      netDelta: currentFlow.netDelta,
+      cvd: currentFlow.cvd,
+      buyPressurePct: Number(currentFlow.buyPressurePct.toFixed(1)),
+      imbalanceBias: currentFlow.imbalanceBias,
+    },
   };
 
-  snapshotCache.set(timeframe, { data: response, expiresAt: Date.now() + 12_000 });
+  snapshotCache.set(cacheKey, { data: response, expiresAt: Date.now() + 8_000 });
   return response;
 }
 
@@ -552,9 +763,10 @@ app.post('/api/auth/logout', logoutHandler);
 app.get('/api/market/xauusd', requireAppAuth, async (req: Request, res: Response) => {
   const tfParam = String(req.query.timeframe || '15m') as TimeframeKey;
   const timeframe: TimeframeKey = tfParam in TIMEFRAME_MAP ? tfParam : '15m';
+  const tvSymbol = normalizeTvSymbol(req.query.symbol);
 
   try {
-    const snapshot = await buildMarketSnapshot(timeframe);
+    const snapshot = await buildMarketSnapshot(timeframe, tvSymbol);
     res.json(snapshot);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to load live XAUUSD data';
@@ -565,6 +777,7 @@ app.get('/api/market/xauusd', requireAppAuth, async (req: Request, res: Response
 app.post('/api/ai/signal', requireAppAuth, async (req: Request, res: Response) => {
   const timeframeRaw = String(req.body?.timeframe || '15m') as TimeframeKey;
   const timeframe: TimeframeKey = timeframeRaw in TIMEFRAME_MAP ? timeframeRaw : '15m';
+  const tvSymbol = normalizeTvSymbol(req.body?.tvSymbol);
   const riskProfileRaw = String(req.body?.riskProfile || 'Balanced') as RiskProfile;
   const riskProfile: RiskProfile =
     riskProfileRaw === 'Conservative' || riskProfileRaw === 'Aggressive'
@@ -575,49 +788,84 @@ app.post('/api/ai/signal', requireAppAuth, async (req: Request, res: Response) =
     typeof req.body?.smcContext === 'string' ? req.body.smcContext : '';
 
   try {
-    const snapshot = await buildMarketSnapshot(timeframe);
+    const snapshot = await buildMarketSnapshot(timeframe, tvSymbol);
     const ai = createGeminiClient();
     const modelName = 'gemini-4-hydrogen';
 
-    // Step 1 (optional): Google Search Grounding for live gold/DXY/Fed catalysts
+    // Step 1 (optional): Google Search Grounding for live gold/DXY/Fed catalysts (cached 10m)
     let macroContextSummary = 'Live search grounding disabled for this signal.';
     let sources: GroundingSource[] = [];
 
     if (useSearchGrounding) {
-      try {
-        const searchResponse = await ai.models.generateContent({
-          model: modelName,
-          contents:
-            `Summarize the latest market catalysts affecting XAUUSD (spot gold price), US Dollar Index (DXY), Federal Reserve rate expectations, and geopolitical safe-haven demand today (${new Date().toISOString().slice(0, 10)}). Keep it factual, concise, and focused on price drivers in 4 bullet points.`,
-          config: {
-            tools: [{ googleSearch: {} }],
-          },
-        });
+      const now = Date.now();
+      if (macroGroundingCache && macroGroundingCache.expiresAt > now) {
+        macroContextSummary = macroGroundingCache.summary;
+        sources = macroGroundingCache.sources;
+      } else if (now < searchGroundingCooldownUntil) {
+        macroContextSummary =
+          'Live web catalyst search temporarily paused due to API rate limits; using quantitative & macro price feeds.';
+      } else {
+        try {
+          const searchResponse = await ai.models.generateContent({
+            model: modelName,
+            contents:
+              `Summarize the latest market catalysts affecting XAUUSD (spot gold price), US Dollar Index (DXY), Federal Reserve rate expectations, and geopolitical safe-haven demand today (${new Date().toISOString().slice(0, 10)}). Keep it factual, concise, and focused on price drivers in 4 bullet points.`,
+            config: {
+              tools: [{ googleSearch: {} }],
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          });
 
-        if (searchResponse.text) {
-          macroContextSummary = searchResponse.text;
-        }
-
-        const chunks = searchResponse.candidates?.[0]?.groundingMetadata?.groundingChunks;
-        if (Array.isArray(chunks)) {
-          const seen = new Set<string>();
-          for (const chunk of chunks) {
-            const uri = chunk.web?.uri;
-            const title = chunk.web?.title;
-            if (uri && title && !seen.has(uri)) {
-              seen.add(uri);
-              sources.push({ title, uri });
-            }
+          if (searchResponse.text) {
+            macroContextSummary = searchResponse.text;
           }
-          sources = sources.slice(0, 5);
+
+          const chunks = searchResponse.candidates?.[0]?.groundingMetadata?.groundingChunks;
+          if (Array.isArray(chunks)) {
+            const seen = new Set<string>();
+            for (const chunk of chunks) {
+              const uri = chunk.web?.uri;
+              const title = chunk.web?.title;
+              if (uri && title && !seen.has(uri)) {
+                seen.add(uri);
+                sources.push({ title, uri });
+              }
+            }
+            sources = sources.slice(0, 5);
+          }
+
+          macroGroundingCache = {
+            summary: macroContextSummary,
+            sources,
+            expiresAt: now + 10 * 60_000,
+          };
+        } catch (searchErr) {
+          if (isQuotaError(searchErr)) {
+            searchGroundingCooldownUntil = now + 5 * 60_000;
+            macroContextSummary =
+              'Live web catalyst search skipped due to Gemini Search quota limits; using quantitative & macro price feeds.';
+          } else {
+            macroContextSummary =
+              'Live web catalyst search temporarily unavailable; using quantitative & macro price feeds.';
+          }
         }
-      } catch (searchErr) {
-        console.warn('Search grounding fallback:', searchErr);
-        macroContextSummary = 'Live web catalyst search unavailable; using quantitative & macro price feeds.';
       }
     }
 
-    // Step 2: Quantitative + Macro Signal Synthesis with strict JSON schema
+    // Step 2: Unified SMC/ICT + Institutional Order Flow + Macro Signal Synthesis
+    const smcServer = computeSmcOverlay(
+      snapshot.candles,
+      timeframe,
+      DEFAULT_SMC_SETTINGS,
+      snapshot.keyLevels
+    );
+    const flowServer = computeOrderFlow(snapshot.candles);
+    const instConfluence = computeInstitutionalConfluence(
+      snapshot.candles,
+      smcServer,
+      flowServer
+    );
+
     const recentCandles = snapshot.candles.slice(-20).map((c) => ({
       t: new Date(c.time * 1000).toISOString().slice(11, 16),
       o: c.open,
@@ -626,8 +874,16 @@ app.post('/api/ai/signal', requireAppAuth, async (req: Request, res: Response) =
       c: c.close,
     }));
 
+    const recentFlowBars = flowServer.bars.slice(0, 8).map((b) => ({
+      t: new Date(b.time * 1000).toISOString().slice(11, 16),
+      c: b.close,
+      delta: b.delta,
+      cvd: b.cvd,
+      flow: b.classification,
+    }));
+
     const analysisPrompt = `
-You are an institutional quantitative XAU/USD (Spot Gold) strategist.
+You are an institutional quantitative XAU/USD (Spot Gold) strategist combining Smart Money Concepts (SMC/ICT) with Institutional Order Flow (Volume Delta, CVD, Bid/Ask Imbalance, and Liquidity Absorption).
 Analyze the following REAL-TIME market data and synthesize a precise, actionable trading signal tailored to the ${riskProfile} risk profile on the ${timeframe} timeframe.
 
 CURRENT MARKET SNAPSHOT (${snapshot.sourceFeed}):
@@ -636,9 +892,7 @@ CURRENT MARKET SNAPSHOT (${snapshot.sourceFeed}):
 - 24h High / Low: $${snapshot.high24h.toFixed(2)} / $${snapshot.low24h.toFixed(2)}
 
 TECHNICAL INDICATORS (${timeframe}):
-- EMA 20: $${snapshot.indicators.ema20.toFixed(2)}
-- EMA 50: $${snapshot.indicators.ema50.toFixed(2)}
-- EMA 200: $${snapshot.indicators.ema200.toFixed(2)}
+- EMA 20: $${snapshot.indicators.ema20.toFixed(2)} | EMA 50: $${snapshot.indicators.ema50.toFixed(2)} | EMA 200: $${snapshot.indicators.ema200.toFixed(2)}
 - Trend Structure: ${snapshot.indicators.trendSummary}
 - RSI (14): ${snapshot.indicators.rsi14} (${snapshot.indicators.momentumSummary})
 - MACD (12,26,9): Line ${snapshot.indicators.macdLine}, Signal ${snapshot.indicators.macdSignal}, Histogram ${snapshot.indicators.macdHistogram}
@@ -648,13 +902,22 @@ TECHNICAL INDICATORS (${timeframe}):
 - Key Daily/Weekly Levels: PDH $${snapshot.keyLevels.pdh ?? 'N/A'} | PDL $${snapshot.keyLevels.pdl ?? 'N/A'} | PWH $${snapshot.keyLevels.pwh ?? 'N/A'} | PWL $${snapshot.keyLevels.pwl ?? 'N/A'}
 
 SMC / ICT INDICATOR CONTEXT:
-${smcContextText || 'Standard SMC structure evaluation'}
+${smcContextText || `Structure ${smcServer.summary.trendLabel}, Zone ${smcServer.summary.zonePosition}, OTE ${smcServer.summary.oteStatus}`}
 
-MULTI-TIMEFRAME ALIGNMENT:
+INSTITUTIONAL ORDER FLOW & SMC/ICT CONFLUENCE (${timeframe}):
+- Unified Verdict: ${instConfluence.verdict} (${instConfluence.alignment}, Combined Score ${instConfluence.combinedScore}%)
+- POI Confluence: ${instConfluence.poiConfluence}
+- Session Net Volume Delta: ${flowServer.netDelta >= 0 ? '+' : ''}${flowServer.netDelta} | CVD: ${flowServer.cvd >= 0 ? '+' : ''}${flowServer.cvd} (Slope: ${flowServer.cvdSlope})
+- Buy/Sell Pressure: ${flowServer.buyPressurePct.toFixed(1)}% Buy (${flowServer.imbalanceBias}) | Latest Bar Flow: ${flowServer.latestFlowSignal}
+- CVD Divergence Check: ${instConfluence.divergence}
+- High-Volume Absorption Nodes: ${flowServer.absorptionZones.map((z) => `$${z.priceLevel.toFixed(2)} (${z.bias}, Δ ${z.netDelta >= 0 ? '+' : ''}${z.netDelta})`).join(' | ') || 'None'}
+- Recent 8 Order Flow Bars: ${JSON.stringify(recentFlowBars)}
+
+MULTI-TIMEFRAME SMC × ORDER FLOW ALIGNMENT:
 ${snapshot.timeframes
   .map(
     (tf) =>
-      `- ${tf.timeframe}: Price $${tf.price}, EMA20 $${tf.ema20}, EMA50 $${tf.ema50}, RSI ${tf.rsi14}, MACD Hist ${tf.macdHistogram}, Bias ${tf.bias}, OTE ${tf.oteStatus ?? 'NONE'}${tf.oteSweetSpot ? ` (0.705 $${tf.oteSweetSpot})` : ''}`
+      `- ${tf.timeframe}: Price $${tf.price}, SMC ${tf.smcBias} (${tf.confirmationPct}%), OTE ${tf.oteStatus ?? 'NONE'}${tf.oteSweetSpot ? ` ($${tf.oteSweetSpot})` : ''}, Flow ${tf.buyPressurePct ?? 50}% Buy (Δ ${tf.netDelta ?? 0}), Combined ${tf.combinedBias ?? 'NEUTRAL'} (${tf.combinedScore ?? tf.confirmationPct}%)`
   )
   .join('\n')}
 
@@ -668,20 +931,23 @@ RECENT 20 CANDLES (OHLC):
 ${JSON.stringify(recentCandles)}
 
 RULES:
-1. All price levels (entryPrice, entryZoneMin, entryZoneMax, stopLoss, takeProfit1, takeProfit2) MUST be realistic relative to current Spot Price ($${snapshot.price.toFixed(2)}) and ATR ($${snapshot.indicators.atr14.toFixed(2)}).
-2. If bias is BUY or STRONG BUY: stopLoss < entryPrice < takeProfit1 < takeProfit2.
-3. If bias is SELL or STRONG SELL: stopLoss > entryPrice > takeProfit1 > takeProfit2.
-4. If bias is NEUTRAL (consolidation/range-bound): provide breakout trigger levels around current pivot/Bollinger range.
-5. For Conservative profile, widen SL using 1.5x-2.0x ATR and target conservative S/R levels; for Aggressive profile, use tighter 0.8x-1.2x ATR entry refinement.
-6. Confidence must be an integer 0-100 reflecting genuine multi-timeframe & indicator alignment.
+1. Synthesize BOTH SMC/ICT (liquidity sweeps, order blocks, FVGs, OTE 0.62-0.79, premium/discount) AND Institutional Order Flow (volume delta, CVD slope/divergence, absorption nodes) in setupType, technicalSummary, and confluenceFactors.
+2. All price levels (entryPrice, entryZoneMin, entryZoneMax, stopLoss, takeProfit1, takeProfit2) MUST be realistic relative to current Spot Price ($${snapshot.price.toFixed(2)}) and ATR ($${snapshot.indicators.atr14.toFixed(2)}).
+3. If bias is BUY or STRONG BUY: stopLoss < entryPrice < takeProfit1 < takeProfit2.
+4. If bias is SELL or STRONG SELL: stopLoss > entryPrice > takeProfit1 > takeProfit2.
+5. If bias is NEUTRAL (consolidation/range-bound or unresolved CVD divergence): provide breakout trigger levels around current pivot/Bollinger/absorption range.
+6. For Conservative profile, widen SL using 1.5x-2.0x ATR and require SMC + Order Flow alignment; for Aggressive profile, use tighter 0.8x-1.2x ATR entry refinement around OBs/FVGs/OTE.
+7. Confidence must be an integer 0-100 reflecting genuine multi-timeframe SMC + Order Flow + macro alignment.
 `;
 
-    const signalResponse = await ai.models.generateContent({
-      model: modelName,
-      contents: analysisPrompt,
-      config: {
-        systemInstruction:
-          'You are an institutional commodities and FX quantitative analyst specializing in XAUUSD. Always respond strictly in valid JSON matching the requested schema. Be concise, objective, and mathematically consistent.',
+    const signalResponse = await withGeminiRetry(() =>
+      ai.models.generateContent({
+        model: modelName,
+        contents: analysisPrompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction:
+            'You are an institutional commodities and FX quantitative analyst specializing in XAUUSD SMC/ICT and Order Flow synthesis. Always respond strictly in valid JSON matching the requested schema. Be concise, objective, and mathematically consistent.',
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -754,8 +1020,9 @@ RULES:
             'invalidationCondition',
           ],
         },
-      },
-    });
+        },
+      })
+    );
 
     const parsed = JSON.parse((signalResponse.text ?? '{}').trim());
 
@@ -789,10 +1056,9 @@ RULES:
 
     res.json(result);
   } catch (err: unknown) {
-    console.error('Gemini AI Signal Error:', err);
     const rawMsg = err instanceof Error ? err.message : 'Failed to generate AI signal.';
     let status = 500;
-    let userMessage = rawMsg;
+    let userMessage = 'Unable to generate Gemini AI signal right now. Please try again shortly.';
 
     if (rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('400')) {
       status = 400;
@@ -805,7 +1071,7 @@ RULES:
     } else if (rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
       status = 429;
       userMessage =
-        'Gemini API rate limit reached. Please retry in a moment or check your quota in Settings > Secrets.';
+        'Gemini API quota limit reached. Upgrading to a billing-enabled API key in Settings > Secrets increases your quota, or toggle off Live News Grounding and retry.';
     } else if (
       rawMsg.includes('UNAVAILABLE') ||
       rawMsg.includes('503') ||
@@ -814,6 +1080,8 @@ RULES:
       status = 503;
       userMessage =
         'Gemini AI is temporarily experiencing high demand. Please click Retry Analysis in a few seconds.';
+    } else {
+      console.error('Gemini AI Signal Error:', rawMsg);
     }
 
     res.status(status).json({ error: userMessage });

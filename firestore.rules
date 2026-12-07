@@ -108,6 +108,47 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidTradeOrder(data, userId, orderId) {
+      return data.keys().hasAll([
+          'ownerId', 'orderId', 'symbol', 'timeframe', 'side', 'orderType',
+          'status', 'lots', 'entryPrice', 'stopLoss', 'takeProfit',
+          'closePrice', 'realizedPnl', 'sourceLabel', 'notes', 'closedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'orderId', 'symbol', 'timeframe', 'side', 'orderType',
+          'status', 'lots', 'entryPrice', 'stopLoss', 'takeProfit',
+          'closePrice', 'realizedPnl', 'sourceLabel', 'notes', 'closedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.orderId)
+        && data.orderId.size() <= 64
+        && data.orderId == orderId
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 16
+        && data.timeframe is string && data.timeframe.size() <= 8
+        && data.timeframe in ['1m', '5m', '15m', '30m', '1h', '4h', '1d']
+        && data.side is string && data.side.size() <= 8
+        && data.side in ['BUY', 'SELL']
+        && data.orderType is string && data.orderType.size() <= 10
+        && data.orderType in ['MARKET', 'LIMIT', 'STOP']
+        && data.status is string && data.status.size() <= 12
+        && data.status in ['PENDING', 'OPEN', 'CLOSED', 'CANCELLED']
+        && data.lots is number && data.lots >= 0.01 && data.lots <= 100
+        && data.entryPrice is number && data.entryPrice > 0
+        && data.stopLoss is number && data.stopLoss >= 0
+        && data.takeProfit is number && data.takeProfit >= 0
+        && data.closePrice is number && data.closePrice >= 0
+        && data.realizedPnl is number
+        && data.sourceLabel is string && data.sourceLabel.size() <= 64
+        && data.notes is string && data.notes.size() <= 300
+        && data.closedAt is string && data.closedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // ─── User Preferences Collection ───
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -144,6 +185,63 @@ service cloud.firestore {
           && isValidId(signalId)
           && isOwner(userId)
           && existing().ownerId == request.auth.uid;
+      }
+
+      // ─── User Trade Orders Subcollection ───
+      match /orders/{orderId} {
+        allow get: if isValidId(userId) && isValidId(orderId) && isOwner(userId);
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(orderId)
+          && isOwner(userId)
+          && isValidTradeOrder(incoming(), userId, orderId)
+          && incoming().status in ['PENDING', 'OPEN']
+          && incoming().closePrice == 0
+          && incoming().realizedPnl == 0
+          && incoming().closedAt == ''
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(orderId)
+          && isOwner(userId)
+          && isValidTradeOrder(incoming(), userId, orderId)
+          && existing().status in ['PENDING', 'OPEN']
+          && incoming().ownerId == existing().ownerId
+          && incoming().orderId == existing().orderId
+          && incoming().symbol == existing().symbol
+          && incoming().side == existing().side
+          && incoming().orderType == existing().orderType
+          && incoming().lots == existing().lots
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              existing().status == 'PENDING'
+              && incoming().status == 'OPEN'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'entryPrice', 'updatedAt'])
+            ) || (
+              incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['stopLoss', 'takeProfit', 'notes', 'updatedAt'])
+            ) || (
+              existing().status == 'OPEN'
+              && incoming().status == 'CLOSED'
+              && incoming().closePrice > 0
+              && incoming().closedAt.size() >= 1
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'closePrice', 'realizedPnl', 'closedAt', 'updatedAt'])
+            ) || (
+              existing().status == 'PENDING'
+              && incoming().status == 'CANCELLED'
+              && incoming().closedAt.size() >= 1
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'closedAt', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(userId)
+          && isValidId(orderId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && existing().status in ['CLOSED', 'CANCELLED'];
       }
     }
   }

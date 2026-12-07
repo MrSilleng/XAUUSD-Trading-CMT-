@@ -73,6 +73,12 @@ export interface TimeframeSnapshot {
   qualified75: boolean;
   oteStatus?: 'OTE BUY' | 'OTE SELL' | 'NONE';
   oteSweetSpot?: number;
+  netDelta?: number;
+  cvd?: number;
+  buyPressurePct?: number;
+  flowBias?: 'BUYERS IN CONTROL' | 'SELLERS IN CONTROL' | 'BALANCED FLOW';
+  combinedBias?: 'ALIGNED BULLISH' | 'ALIGNED BEARISH' | 'DIVERGENT' | 'NEUTRAL';
+  combinedScore?: number;
 }
 
 export interface KeyLevelsSnapshot {
@@ -102,6 +108,12 @@ export interface MarketSnapshotResponse {
   macro: MacroBenchmark[];
   timeframes: TimeframeSnapshot[];
   keyLevels: KeyLevelsSnapshot;
+  orderFlow?: {
+    netDelta: number;
+    cvd: number;
+    buyPressurePct: number;
+    imbalanceBias: 'BUYERS IN CONTROL' | 'SELLERS IN CONTROL' | 'BALANCED FLOW';
+  };
 }
 
 export interface SignalConfluenceFactor {
@@ -139,3 +151,113 @@ export interface AISignalResponse {
   generatedAt: string;
   modelUsed: string;
 }
+
+export type OrderSide = 'BUY' | 'SELL';
+
+export type OrderType = 'MARKET' | 'LIMIT' | 'STOP';
+
+export type OrderStatus = 'PENDING' | 'OPEN' | 'CLOSED' | 'CANCELLED';
+
+export interface TradeOrder {
+  id: string;
+  symbol: string;
+  timeframe: TimeframeKey;
+  side: OrderSide;
+  orderType: OrderType;
+  status: OrderStatus;
+  lots: number;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  closePrice: number;
+  realizedPnl: number;
+  sourceLabel: string;
+  notes: string;
+  closedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrderPreset {
+  side: OrderSide;
+  orderType?: OrderType;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  lots?: number;
+  timeframe?: TimeframeKey;
+  sourceLabel: string;
+}
+
+export type OrderFlowClassification =
+  | 'Aggressive Buy'
+  | 'Aggressive Sell'
+  | 'Buy Absorption'
+  | 'Sell Absorption'
+  | 'Balanced';
+
+export interface OrderFlowBar {
+  time: number;
+  close: number;
+  high: number;
+  low: number;
+  volume: number;
+  buyVol: number;
+  sellVol: number;
+  delta: number;
+  cvd: number;
+  imbalancePct: number;
+  classification: OrderFlowClassification;
+}
+
+export interface OrderFlowAbsorptionZone {
+  priceLevel: number;
+  totalVolume: number;
+  netDelta: number;
+  bias: 'Demand Absorption' | 'Supply Absorption' | 'Balanced Node';
+}
+
+export interface OrderFlowSummary {
+  totalBuyVol: number;
+  totalSellVol: number;
+  netDelta: number;
+  cvd: number;
+  cvdSlope: 'RISING' | 'FALLING' | 'FLAT';
+  buyPressurePct: number;
+  imbalanceBias: 'BUYERS IN CONTROL' | 'SELLERS IN CONTROL' | 'BALANCED FLOW';
+  latestFlowSignal: OrderFlowClassification;
+  bars: OrderFlowBar[];
+  absorptionZones: OrderFlowAbsorptionZone[];
+}
+
+export interface InstitutionalConfluenceDriver {
+  label: string;
+  reading: string;
+  impact: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+}
+
+export interface InstitutionalConfluence {
+  verdict:
+    | 'STRONG ACCUMULATION'
+    | 'BULLISH ALIGNED'
+    | 'BULLISH ABSORPTION'
+    | 'NEUTRAL / BALANCED'
+    | 'BEARISH ABSORPTION'
+    | 'BEARISH ALIGNED'
+    | 'STRONG DISTRIBUTION';
+  alignment: 'ALIGNED BULLISH' | 'ALIGNED BEARISH' | 'DIVERGENT' | 'NEUTRAL';
+  combinedScore: number;
+  smcScore: number;
+  orderFlowScore: number;
+  cvdSlope: 'RISING' | 'FALLING' | 'FLAT';
+  divergence: 'BULLISH CVD DIVERGENCE' | 'BEARISH CVD DIVERGENCE' | 'NONE';
+  latestFlowSignal: OrderFlowClassification;
+  poiConfluence: string;
+  recommendedSide: OrderSide;
+  recommendedEntry: number;
+  recommendedSl: number;
+  recommendedTp1: number;
+  recommendedTp2: number;
+  drivers: InstitutionalConfluenceDriver[];
+}
+

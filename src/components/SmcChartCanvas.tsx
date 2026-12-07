@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RotateCcw, SlidersHorizontal } from 'lucide-react';
-import type { AISignalResponse, Candle, TimeframeKey } from '../types/market';
+import type {
+  AISignalResponse,
+  Candle,
+  OrderFlowSummary,
+  TimeframeKey,
+  TradeOrder,
+  TradingViewFeedSymbol,
+} from '../types/market';
 import type { SmcOverlayResult, SmcSettings } from '../lib/smcEngine';
 
 interface SmcChartCanvasProps {
@@ -11,6 +18,9 @@ interface SmcChartCanvasProps {
   settings: SmcSettings;
   onSettingsChange: (next: SmcSettings) => void;
   activeAiSignal: AISignalResponse | null;
+  orders?: TradeOrder[];
+  orderFlow?: OrderFlowSummary;
+  tvSymbol?: TradingViewFeedSymbol;
 }
 
 export function SmcChartCanvas({
@@ -21,6 +31,9 @@ export function SmcChartCanvas({
   settings,
   onSettingsChange,
   activeAiSignal,
+  orders = [],
+  orderFlow,
+  tvSymbol = 'OANDA:XAUUSD',
 }: SmcChartCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -32,6 +45,8 @@ export function SmcChartCanvas({
   const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null);
   const [showControls, setShowControls] = useState<boolean>(false);
   const [showAiOverlay, setShowAiOverlay] = useState<boolean>(true);
+  const [showOrderLines, setShowOrderLines] = useState<boolean>(true);
+  const [showOrderFlowStrip, setShowOrderFlowStrip] = useState<boolean>(true);
 
   const dragRef = useRef<{ active: boolean; startX: number; startEndIdx: number }>({
     active: false,
@@ -104,7 +119,13 @@ export function SmcChartCanvas({
     const padTop = 20;
     const padBottom = 28;
     const plotW = Math.max(100, size.width - padLeft - padRight);
-    const plotH = Math.max(100, size.height - padTop - padBottom);
+    const plotH = Math.max(120, size.height - padTop - padBottom);
+    const hasFlowStrip = Boolean(
+      showOrderFlowStrip && orderFlow && orderFlow.bars.length > 0 && plotH >= 190
+    );
+    const deltaStripH = hasFlowStrip ? 46 : 0;
+    const deltaGap = hasFlowStrip ? 6 : 0;
+    const pricePlotH = Math.max(90, plotH - deltaStripH - deltaGap);
 
     const totalSlots = visibleCount + rightOffset;
     const stepX = plotW / totalSlots;
@@ -145,8 +166,8 @@ export function SmcChartCanvas({
     const priceSpan = maxPrice - minPrice;
 
     const xFor = (barIdx: number) => padLeft + (barIdx - startIdx) * stepX + stepX / 2;
-    const yFor = (price: number) => padTop + ((maxPrice - price) / priceSpan) * plotH;
-    const priceForY = (y: number) => maxPrice - ((y - padTop) / plotH) * priceSpan;
+    const yFor = (price: number) => padTop + ((maxPrice - price) / priceSpan) * pricePlotH;
+    const priceForY = (y: number) => maxPrice - ((y - padTop) / pricePlotH) * priceSpan;
     const plotRightX = padLeft + plotW;
 
     // 1. Grid lines
@@ -162,10 +183,10 @@ export function SmcChartCanvas({
       ctx.stroke();
     }
 
-    // Clip to chart plot area
+    // Clip to price plot area
     ctx.save();
     ctx.beginPath();
-    ctx.rect(padLeft, padTop, plotW, plotH);
+    ctx.rect(padLeft, padTop, plotW, pricePlotH);
     ctx.clip();
 
     // 2. Draw SMC Boxes (Background zones first: PREM/DISC/RANGE/SESSION/OTE, then OB/FVG/SD/POOL)
@@ -224,7 +245,7 @@ export function SmcChartCanvas({
       const endBar = ln.extendRight ? effectiveEndIdx + rightOffset - 1 : ln.x2;
       if (endBar < startIdx || ln.x1 > effectiveEndIdx + rightOffset) continue;
       const y = yFor(ln.y);
-      if (y < padTop - 20 || y > padTop + plotH + 20) continue;
+      if (y < padTop - 20 || y > padTop + pricePlotH + 20) continue;
 
       const x1 = Math.max(padLeft, xFor(ln.x1));
       const x2 = Math.min(plotRightX - 4, xFor(endBar));
@@ -255,6 +276,42 @@ export function SmcChartCanvas({
       }
     }
 
+    // 3b. Institutional Absorption Nodes (top 2 high-volume price clusters)
+    if (hasFlowStrip && orderFlow && orderFlow.absorptionZones.length > 0) {
+      for (const az of orderFlow.absorptionZones.slice(0, 2)) {
+        const y = yFor(az.priceLevel);
+        if (y < padTop + 8 || y > padTop + pricePlotH - 8) continue;
+        const absColor =
+          az.bias === 'Demand Absorption'
+            ? 'rgba(16, 185, 129, 0.72)'
+            : az.bias === 'Supply Absorption'
+            ? 'rgba(239, 68, 68, 0.72)'
+            : 'rgba(148, 163, 184, 0.55)';
+        const absLabel =
+          az.bias === 'Demand Absorption'
+            ? `DEMAND ABS $${az.priceLevel.toFixed(2)}`
+            : az.bias === 'Supply Absorption'
+            ? `SUPPLY ABS $${az.priceLevel.toFixed(2)}`
+            : `ABS NODE $${az.priceLevel.toFixed(2)}`;
+
+        ctx.save();
+        ctx.strokeStyle = absColor;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(padLeft, Math.round(y) + 0.5);
+        ctx.lineTo(plotRightX, Math.round(y) + 0.5);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = absColor;
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(absLabel, padLeft + 6, y - 2);
+      }
+    }
+
     // 4. Optional Gemini AI Signal Overlay Lines (when active)
     if (showAiOverlay && activeAiSignal) {
       const aiLines = [
@@ -265,7 +322,7 @@ export function SmcChartCanvas({
       ];
       for (const al of aiLines) {
         const y = yFor(al.y);
-        if (y < padTop || y > padTop + plotH) continue;
+        if (y < padTop || y > padTop + pricePlotH) continue;
         ctx.save();
         ctx.strokeStyle = al.color;
         ctx.lineWidth = 1.5;
@@ -281,6 +338,58 @@ export function SmcChartCanvas({
         ctx.textAlign = 'left';
         ctx.textBaseline = 'bottom';
         ctx.fillText(al.label, padLeft + 6, y - 2);
+      }
+    }
+
+    // 4b. Active & Working Order Flow Execution Lines
+    const chartOrders = orders.filter(
+      (o) => o.status === 'OPEN' || o.status === 'PENDING'
+    );
+    if (showOrderLines && chartOrders.length > 0) {
+      for (const ord of chartOrders) {
+        const ordLines: { label: string; y: number; color: string; dash: number[] }[] = [
+          {
+            label: `${ord.status === 'OPEN' ? 'POS' : ord.orderType} ${ord.side} ${ord.lots.toFixed(2)} @ $${ord.entryPrice.toFixed(2)}`,
+            y: ord.entryPrice,
+            color: ord.side === 'BUY' ? '#2563eb' : '#ea580c',
+            dash: ord.status === 'OPEN' ? [] : [4, 4],
+          },
+        ];
+        if (ord.stopLoss > 0) {
+          ordLines.push({
+            label: `ORD SL $${ord.stopLoss.toFixed(2)}`,
+            y: ord.stopLoss,
+            color: '#dc2626',
+            dash: [4, 3],
+          });
+        }
+        if (ord.takeProfit > 0) {
+          ordLines.push({
+            label: `ORD TP $${ord.takeProfit.toFixed(2)}`,
+            y: ord.takeProfit,
+            color: '#16a34a',
+            dash: [4, 3],
+          });
+        }
+        for (const ol of ordLines) {
+          const y = yFor(ol.y);
+          if (y < padTop || y > padTop + pricePlotH) continue;
+          ctx.save();
+          ctx.strokeStyle = ol.color;
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash(ol.dash);
+          ctx.beginPath();
+          ctx.moveTo(padLeft, Math.round(y) + 0.5);
+          ctx.lineTo(plotRightX, Math.round(y) + 0.5);
+          ctx.stroke();
+          ctx.restore();
+
+          ctx.fillStyle = ol.color;
+          ctx.font = '600 10px "JetBrains Mono", monospace';
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(ol.label, plotRightX - 8, y - 2);
+        }
       }
     }
 
@@ -318,7 +427,7 @@ export function SmcChartCanvas({
       if (lb.x < startIdx - 1 || lb.x > effectiveEndIdx + 1) continue;
       const cx = xFor(lb.x);
       const cy = yFor(lb.y);
-      if (cy < padTop - 15 || cy > padTop + plotH + 15) continue;
+      if (cy < padTop - 15 || cy > padTop + pricePlotH + 15) continue;
 
       ctx.font = lb.kind === 'SIGNAL' ? '700 11px "DM Sans", sans-serif' : '600 10px "DM Sans", sans-serif';
       const tw = ctx.measureText(lb.text).width;
@@ -344,22 +453,107 @@ export function SmcChartCanvas({
       }
     }
 
-    // 7. Crosshair inside plot
-    if (hoverPos && hoverPos.x >= padLeft && hoverPos.x <= plotRightX && hoverPos.y >= padTop && hoverPos.y <= padTop + plotH) {
+    // 7. Crosshair inside price plot
+    if (hoverPos && hoverPos.x >= padLeft && hoverPos.x <= plotRightX && hoverPos.y >= padTop && hoverPos.y <= padTop + pricePlotH) {
       ctx.save();
       ctx.strokeStyle = isDark ? 'rgba(226, 232, 240, 0.35)' : 'rgba(15, 23, 42, 0.35)';
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
       ctx.moveTo(hoverPos.x, padTop);
-      ctx.lineTo(hoverPos.x, padTop + plotH);
+      ctx.lineTo(hoverPos.x, padTop + pricePlotH);
       ctx.moveTo(padLeft, hoverPos.y);
       ctx.lineTo(plotRightX, hoverPos.y);
       ctx.stroke();
       ctx.restore();
     }
 
-    ctx.restore(); // end plot clip
+    ctx.restore(); // end price plot clip
+
+    // 7b. Bottom Volume Delta + CVD Sub-Strip
+    if (hasFlowStrip && orderFlow) {
+      const stripTop = padTop + pricePlotH + deltaGap;
+      const zeroY = stripTop + deltaStripH * 0.54;
+      const halfBarMaxH = deltaStripH * 0.4;
+
+      ctx.strokeStyle = borderLine;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padLeft, Math.round(stripTop) + 0.5);
+      ctx.lineTo(plotRightX, Math.round(stripTop) + 0.5);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, stripTop, plotW, deltaStripH);
+      ctx.clip();
+
+      ctx.strokeStyle = gridColor;
+      ctx.beginPath();
+      ctx.moveTo(padLeft, Math.round(zeroY) + 0.5);
+      ctx.lineTo(plotRightX, Math.round(zeroY) + 0.5);
+      ctx.stroke();
+
+      const flowByTime = new Map(orderFlow.bars.map((b) => [b.time, b]));
+      let maxAbsDelta = 1;
+      let minCvd = Infinity;
+      let maxCvd = -Infinity;
+      for (let i = startIdx; i <= effectiveEndIdx; i++) {
+        const fb = flowByTime.get(candles[i].time);
+        if (!fb) continue;
+        maxAbsDelta = Math.max(maxAbsDelta, Math.abs(fb.delta));
+        minCvd = Math.min(minCvd, fb.cvd);
+        maxCvd = Math.max(maxCvd, fb.cvd);
+      }
+
+      const barW = Math.max(2, bodyW * 0.85);
+      for (let i = startIdx; i <= effectiveEndIdx; i++) {
+        const fb = flowByTime.get(candles[i].time);
+        if (!fb) continue;
+        const cx = xFor(i);
+        const h = (Math.abs(fb.delta) / maxAbsDelta) * halfBarMaxH;
+        ctx.fillStyle =
+          fb.delta >= 0 ? 'rgba(16, 185, 129, 0.58)' : 'rgba(239, 68, 68, 0.58)';
+        if (fb.delta >= 0) {
+          ctx.fillRect(cx - barW / 2, zeroY - h, barW, Math.max(1, h));
+        } else {
+          ctx.fillRect(cx - barW / 2, zeroY, barW, Math.max(1, h));
+        }
+      }
+
+      if (Number.isFinite(minCvd) && Number.isFinite(maxCvd)) {
+        const cvdSpan = Math.max(1, maxCvd - minCvd);
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        let started = false;
+        for (let i = startIdx; i <= effectiveEndIdx; i++) {
+          const fb = flowByTime.get(candles[i].time);
+          if (!fb) continue;
+          const cx = xFor(i);
+          const cy =
+            stripTop +
+            deltaStripH -
+            5 -
+            ((fb.cvd - minCvd) / cvdSpan) * (deltaStripH - 12);
+          if (!started) {
+            ctx.moveTo(cx, cy);
+            started = true;
+          } else {
+            ctx.lineTo(cx, cy);
+          }
+        }
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = axisText;
+      ctx.font = '600 9px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`DELTA / CVD (${orderFlow.cvdSlope})`, padLeft + 6, stripTop + 3);
+
+      ctx.restore();
+    }
 
     // 8. Right Price Axis
     ctx.fillStyle = axisBg;
@@ -380,9 +574,22 @@ export function SmcChartCanvas({
       ctx.fillText(p.toFixed(2), plotRightX + 8, yFor(p));
     }
 
+    if (hasFlowStrip && orderFlow) {
+      const stripMidY = padTop + pricePlotH + deltaGap + deltaStripH / 2;
+      ctx.fillStyle = orderFlow.netDelta >= 0 ? '#10b981' : '#ef4444';
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        `Δ ${orderFlow.netDelta >= 0 ? '+' : ''}${orderFlow.netDelta}`,
+        plotRightX + 8,
+        stripMidY
+      );
+    }
+
     // Live Price Tag on Y-Axis
     const lastPrice = candles[candles.length - 1].close;
-    const lastY = Math.min(padTop + plotH - 10, Math.max(padTop + 10, yFor(lastPrice)));
+    const lastY = Math.min(padTop + pricePlotH - 10, Math.max(padTop + 10, yFor(lastPrice)));
     const lastBull = candles[candles.length - 1].close >= candles[candles.length - 1].open;
     ctx.fillStyle = lastBull ? '#16a34a' : '#dc2626';
     ctx.fillRect(plotRightX + 2, lastY - 10, padRight - 6, 20);
@@ -391,7 +598,7 @@ export function SmcChartCanvas({
     ctx.fillText(lastPrice.toFixed(2), plotRightX + 8, lastY);
 
     // Crosshair Y Price Pill
-    if (hoverPos && hoverPos.y >= padTop && hoverPos.y <= padTop + plotH) {
+    if (hoverPos && hoverPos.y >= padTop && hoverPos.y <= padTop + pricePlotH) {
       const hp = priceForY(hoverPos.y);
       ctx.fillStyle = isDark ? '#334155' : '#1e293b';
       ctx.fillRect(plotRightX + 2, hoverPos.y - 10, padRight - 6, 20);
@@ -434,6 +641,10 @@ export function SmcChartCanvas({
     timeframe,
     showAiOverlay,
     activeAiSignal,
+    showOrderLines,
+    orders,
+    orderFlow,
+    showOrderFlowStrip,
     settings.showSig,
   ]);
 
@@ -492,7 +703,8 @@ export function SmcChartCanvas({
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] text-xs">
         <div className="flex flex-wrap items-center gap-3">
           <span className="font-semibold text-slate-800 dark:text-slate-100">
-            SMC / ICT Toolkit
+            SMC / ICT Toolkit ·{' '}
+            <span className="font-mono text-amber-600 dark:text-amber-400">{tvSymbol}</span>
           </span>
           {inspectedCandle && (
             <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
@@ -503,6 +715,19 @@ export function SmcChartCanvas({
         </div>
 
         <div className="flex items-center gap-2">
+          {orders.some((o) => o.status === 'OPEN' || o.status === 'PENDING') && (
+            <button
+              type="button"
+              onClick={() => setShowOrderLines((v) => !v)}
+              className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                showOrderLines
+                  ? 'border-blue-500/60 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {showOrderLines ? 'Hide Order Lines' : 'Show Order Lines'}
+            </button>
+          )}
           {activeAiSignal && (
             <button
               type="button"
@@ -514,6 +739,19 @@ export function SmcChartCanvas({
               }`}
             >
               {showAiOverlay ? 'Hide AI Lines' : 'Show AI Lines'}
+            </button>
+          )}
+          {orderFlow && orderFlow.bars.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowOrderFlowStrip((v) => !v)}
+              className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                showOrderFlowStrip
+                  ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {showOrderFlowStrip ? 'Order Flow: On' : 'Order Flow: Off'}
             </button>
           )}
           <button

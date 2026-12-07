@@ -7,15 +7,31 @@ import { Lock, LogIn, LogOut, Moon, Sun } from 'lucide-react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
 import {
+  cancelOrderInFirestore,
+  clearClosedOrdersInFirestore,
   clearUserSignalsInFirestore,
+  closeOrderInFirestore,
+  createOrderInFirestore,
+  fillPendingOrderInFirestore,
   loadUserPreferences,
+  modifyOrderLevelsInFirestore,
   saveSignalToFirestore,
   saveUserPreferences,
+  subscribeUserOrders,
   subscribeUserSignals,
 } from './lib/firebaseSync';
+import {
+  calculateUnrealizedPnl,
+  checkProtectionTrigger,
+  computeInstitutionalConfluence,
+  computeOrderFlow,
+  shouldFillPendingOrder,
+} from './lib/orderFlowEngine';
 import { AccessGate } from './components/AccessGate';
+import { InstitutionalAnalysisCard } from './components/InstitutionalAnalysisCard';
 import { MarketAnalyticsGrid } from './components/MarketAnalyticsGrid';
 import { MultiTimeframeView } from './components/MultiTimeframeView';
+import { OrderFlowView } from './components/OrderFlowView';
 import {
   PositionCalculatorView,
   type CalculatorPreset,
@@ -31,15 +47,21 @@ import {
 import type {
   AISignalResponse,
   MarketSnapshotResponse,
+  OrderPreset,
+  OrderSide,
+  OrderType,
   RiskProfile,
   TimeframeKey,
   TimeframeSnapshot,
+  TradeOrder,
   TradingViewFeedSymbol,
 } from './types/market';
 
-type WorkspaceTab = 'terminal' | 'mtf' | 'calculator' | 'log';
+type WorkspaceTab = 'terminal' | 'orderflow' | 'mtf' | 'calculator' | 'log';
 
 const SIGNAL_LOG_STORAGE_KEY = 'aurum_quant_signal_log_v1';
+const ORDERS_STORAGE_KEY = 'aurum_quant_orders_v1';
+const PAPER_BALANCE_STORAGE_KEY = 'aurum_quant_paper_balance_v1';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('terminal');
@@ -70,6 +92,21 @@ export default function App() {
     [snapshot?.candles, snapshot?.keyLevels, timeframe, smcSettings]
   );
 
+  const orderFlow = useMemo(
+    () => computeOrderFlow(snapshot?.candles ?? []),
+    [snapshot?.candles]
+  );
+
+  const institutionalConfluence = useMemo(
+    () =>
+      computeInstitutionalConfluence(
+        snapshot?.candles ?? [],
+        smcOverlay,
+        orderFlow
+      ),
+    [snapshot?.candles, smcOverlay, orderFlow]
+  );
+
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
@@ -84,6 +121,27 @@ export default function App() {
     initialized: boolean;
     envConfigured: boolean;
   }>({ ready: false, initialized: true, envConfigured: false });
+
+  const [orders, setOrders] = useState<TradeOrder[]>(() => {
+    try {
+      const saved = localStorage.getItem(ORDERS_STORAGE_KEY);
+      return saved ? (JSON.parse(saved) as TradeOrder[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [startingBalance, setStartingBalance] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem(PAPER_BALANCE_STORAGE_KEY);
+      const parsed = saved ? Number(saved) : 25000;
+      return Number.isFinite(parsed) && parsed >= 100 ? parsed : 25000;
+    } catch {
+      return 25000;
+    }
+  });
+  const [autoExecuteOrders, setAutoExecuteOrders] = useState<boolean>(true);
+  const [orderPreset, setOrderPreset] = useState<OrderPreset | null>(null);
+  const processingOrderIdsRef = useRef<Set<string>>(new Set());
 
   const [signalLog, setSignalLog] = useState<AISignalResponse[]>(() => {
     try {
@@ -138,9 +196,20 @@ export default function App() {
       }
     );
 
+    const unsubOrders = subscribeUserOrders(
+      user.uid,
+      (cloudOrders) => {
+        setOrders(cloudOrders);
+      },
+      (err) => {
+        setSignalError(err.message);
+      }
+    );
+
     return () => {
       cancelled = true;
       unsubSignals();
+      unsubOrders();
     };
   }, [authReady, user]);
 
@@ -203,7 +272,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Persist Signal Log locally when signed out of Firebase
+  // Persist Signal Log & Orders locally when signed out of Firebase
   useEffect(() => {
     if (user) return;
     try {
@@ -213,15 +282,35 @@ export default function App() {
     }
   }, [signalLog, user]);
 
+  useEffect(() => {
+    if (user) return;
+    try {
+      localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(orders.slice(0, 100)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [orders, user]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PAPER_BALANCE_STORAGE_KEY, String(startingBalance));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [startingBalance]);
+
   const fetchMarketSnapshot = useCallback(
-    async (tf: TimeframeKey) => {
+    async (tf: TimeframeKey, symbol: TradingViewFeedSymbol = tvSymbol) => {
       if (!sessionToken) return;
       setMarketLoading(true);
       setMarketError(null);
       try {
-        const res = await fetch(`/api/market/xauusd?timeframe=${encodeURIComponent(tf)}`, {
-          headers: { Authorization: `Bearer ${sessionToken}` },
-        });
+        const res = await fetch(
+          `/api/market/xauusd?timeframe=${encodeURIComponent(tf)}&symbol=${encodeURIComponent(symbol)}`,
+          {
+            headers: { Authorization: `Bearer ${sessionToken}` },
+          }
+        );
         if (res.status === 401) {
           setSessionToken(null);
           setAppUsername(null);
@@ -241,19 +330,82 @@ export default function App() {
         setMarketLoading(false);
       }
     },
-    [sessionToken, refreshAccessStatus]
+    [sessionToken, tvSymbol, refreshAccessStatus]
   );
 
   useEffect(() => {
     if (!sessionToken) return;
-    fetchMarketSnapshot(timeframe);
+    fetchMarketSnapshot(timeframe, tvSymbol);
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        fetchMarketSnapshot(timeframe);
+        fetchMarketSnapshot(timeframe, tvSymbol);
       }
-    }, 15_000);
+    }, 10_000);
     return () => window.clearInterval(intervalId);
-  }, [timeframe, sessionToken, fetchMarketSnapshot]);
+  }, [timeframe, tvSymbol, sessionToken, fetchMarketSnapshot]);
+
+  // Evaluate Working Orders & Open Position TP/SL triggers against live spot
+  useEffect(() => {
+    if (!autoExecuteOrders || !snapshot || snapshot.price <= 0) return;
+    const spot = snapshot.price;
+
+    for (const order of orders) {
+      if (processingOrderIdsRef.current.has(order.id)) continue;
+
+      if (order.status === 'PENDING' && shouldFillPendingOrder(order, spot)) {
+        processingOrderIdsRef.current.add(order.id);
+        const fillPrice = Number(spot.toFixed(2));
+        if (user) {
+          fillPendingOrderInFirestore(user.uid, order.id, fillPrice)
+            .catch((err) => console.error('Auto-fill error:', err))
+            .finally(() => processingOrderIdsRef.current.delete(order.id));
+        } else {
+          const now = new Date().toISOString();
+          setOrders((prev) =>
+            prev.map((o) =>
+              o.id === order.id
+                ? { ...o, status: 'OPEN', entryPrice: fillPrice, updatedAt: now }
+                : o
+            )
+          );
+          processingOrderIdsRef.current.delete(order.id);
+        }
+      } else if (order.status === 'OPEN') {
+        const trigger = checkProtectionTrigger(order, spot);
+        if (trigger) {
+          processingOrderIdsRef.current.add(order.id);
+          const now = new Date().toISOString();
+          if (user) {
+            closeOrderInFirestore(
+              user.uid,
+              order.id,
+              trigger.closePrice,
+              trigger.realizedPnl,
+              now
+            )
+              .catch((err) => console.error('Auto-close protection error:', err))
+              .finally(() => processingOrderIdsRef.current.delete(order.id));
+          } else {
+            setOrders((prev) =>
+              prev.map((o) =>
+                o.id === order.id
+                  ? {
+                      ...o,
+                      status: 'CLOSED',
+                      closePrice: Number(trigger.closePrice.toFixed(2)),
+                      realizedPnl: Number(trigger.realizedPnl.toFixed(2)),
+                      closedAt: now,
+                      updatedAt: now,
+                    }
+                  : o
+              )
+            );
+            processingOrderIdsRef.current.delete(order.id);
+          }
+        }
+      }
+    }
+  }, [snapshot, orders, autoExecuteOrders, user]);
 
   const handleGenerateSignal = useCallback(async () => {
     if (!sessionToken) return;
@@ -271,6 +423,7 @@ export default function App() {
         `Active Order Blocks: ${s.activeBullOBs} Bullish, ${s.activeBearOBs} Bearish`,
         `Active FVGs: ${s.activeFVGs}`,
         `Active Liquidity Levels: ${s.activeBSL} BSL, ${s.activeSSL} SSL`,
+        `Order Flow Synthesis: ${institutionalConfluence.verdict} (${institutionalConfluence.alignment}, ${institutionalConfluence.combinedScore}% combined), Net Delta ${orderFlow.netDelta}, CVD Slope ${orderFlow.cvdSlope}, Buy ${orderFlow.buyPressurePct.toFixed(1)}%, Divergence ${institutionalConfluence.divergence}`,
       ];
       if (s.latestSignal) {
         smcLines.push(
@@ -286,6 +439,7 @@ export default function App() {
         },
         body: JSON.stringify({
           timeframe,
+          tvSymbol,
           riskProfile,
           useSearchGrounding,
           smcContext: smcLines.join('\n'),
@@ -319,9 +473,17 @@ export default function App() {
     sessionToken,
     activeTab,
     timeframe,
+    tvSymbol,
     riskProfile,
     useSearchGrounding,
     smcOverlay.summary,
+    orderFlow.netDelta,
+    orderFlow.cvdSlope,
+    orderFlow.buyPressurePct,
+    institutionalConfluence.verdict,
+    institutionalConfluence.alignment,
+    institutionalConfluence.combinedScore,
+    institutionalConfluence.divergence,
     user,
     refreshAccessStatus,
   ]);
@@ -393,6 +555,166 @@ export default function App() {
     setActiveTab('terminal');
   };
 
+  const handlePlaceOrderFromSignal = (sig: AISignalResponse) => {
+    setActiveSignal(sig);
+    setOrderPreset({
+      side: sig.bias === 'SELL' || sig.bias === 'STRONG SELL' ? 'SELL' : 'BUY',
+      entryPrice: sig.entryPrice,
+      stopLoss: sig.stopLoss,
+      takeProfit: sig.takeProfit1,
+      timeframe: sig.timeframe,
+      sourceLabel: `AI ${sig.timeframe.toUpperCase()} ${sig.bias}`,
+    });
+    setActiveTab('orderflow');
+  };
+
+  const handlePlaceOrderFromTimeframe = (tf: TimeframeSnapshot) => {
+    const side: OrderSide =
+      tf.signalAction === 'SELL' || tf.smcBias === 'BEARISH' ? 'SELL' : 'BUY';
+    setOrderPreset({
+      side,
+      entryPrice: tf.entryPrice,
+      stopLoss: tf.stopLoss,
+      takeProfit: tf.takeProfit1,
+      timeframe: tf.timeframe,
+      sourceLabel: `${tf.timeframe.toUpperCase()} ${tf.smcBias}`,
+    });
+    setActiveTab('orderflow');
+  };
+
+  const handlePlaceOrderFromCalculator = (preset: OrderPreset) => {
+    setOrderPreset(preset);
+    setActiveTab('orderflow');
+  };
+
+  const handleCreateOrder = async (input: {
+    side: OrderSide;
+    orderType: OrderType;
+    lots: number;
+    entryPrice: number;
+    stopLoss: number;
+    takeProfit: number;
+    timeframe: TimeframeKey;
+    sourceLabel: string;
+    notes: string;
+  }) => {
+    const now = new Date().toISOString();
+    const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const newOrder: TradeOrder = {
+      id: orderId,
+      symbol: 'XAUUSD',
+      timeframe: input.timeframe,
+      side: input.side,
+      orderType: input.orderType,
+      status: input.orderType === 'MARKET' ? 'OPEN' : 'PENDING',
+      lots: input.lots,
+      entryPrice: input.entryPrice,
+      stopLoss: input.stopLoss,
+      takeProfit: input.takeProfit,
+      closePrice: 0,
+      realizedPnl: 0,
+      sourceLabel: input.sourceLabel,
+      notes: input.notes,
+      closedAt: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (user) {
+      await createOrderInFirestore(user.uid, newOrder);
+    } else {
+      setOrders((prev) => [newOrder, ...prev].slice(0, 100));
+    }
+  };
+
+  const handleModifyOrder = async (
+    orderId: string,
+    stopLoss: number,
+    takeProfit: number,
+    notes: string
+  ) => {
+    if (user) {
+      await modifyOrderLevelsInFirestore(user.uid, orderId, stopLoss, takeProfit, notes);
+    } else {
+      const now = new Date().toISOString();
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, stopLoss, takeProfit, notes, updatedAt: now } : o
+        )
+      );
+    }
+  };
+
+  const handleCloseOrder = async (order: TradeOrder) => {
+    const closePrice = snapshot?.price && snapshot.price > 0 ? snapshot.price : order.entryPrice;
+    const realizedPnl = Number(calculateUnrealizedPnl(order, closePrice).toFixed(2));
+    const now = new Date().toISOString();
+    if (user) {
+      await closeOrderInFirestore(user.uid, order.id, closePrice, realizedPnl, now);
+    } else {
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === order.id
+            ? {
+                ...o,
+                status: 'CLOSED',
+                closePrice: Number(closePrice.toFixed(2)),
+                realizedPnl,
+                closedAt: now,
+                updatedAt: now,
+              }
+            : o
+        )
+      );
+    }
+  };
+
+  const handleFillPendingOrder = async (order: TradeOrder) => {
+    const fillPrice = snapshot?.price && snapshot.price > 0 ? snapshot.price : order.entryPrice;
+    if (user) {
+      await fillPendingOrderInFirestore(user.uid, order.id, fillPrice);
+    } else {
+      const now = new Date().toISOString();
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === order.id
+            ? { ...o, status: 'OPEN', entryPrice: Number(fillPrice.toFixed(2)), updatedAt: now }
+            : o
+        )
+      );
+    }
+  };
+
+  const handleCancelOrder = async (order: TradeOrder) => {
+    const now = new Date().toISOString();
+    if (user) {
+      await cancelOrderInFirestore(user.uid, order.id, now);
+    } else {
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === order.id
+            ? { ...o, status: 'CANCELLED', closedAt: now, updatedAt: now }
+            : o
+        )
+      );
+    }
+  };
+
+  const handleClearClosedOrders = async () => {
+    const closedIds = orders
+      .filter((o) => o.status === 'CLOSED' || o.status === 'CANCELLED')
+      .map((o) => o.id);
+    if (closedIds.length === 0) return;
+
+    if (user) {
+      await clearClosedOrdersInFirestore(user.uid, closedIds);
+    } else {
+      setOrders((prev) =>
+        prev.filter((o) => o.status !== 'CLOSED' && o.status !== 'CANCELLED')
+      );
+    }
+  };
+
   const handleLockTerminal = async () => {
     const token = sessionToken;
     setSessionToken(null);
@@ -413,6 +735,7 @@ export default function App() {
 
   const navItems: { id: WorkspaceTab; label: string }[] = [
     { id: 'terminal', label: 'Terminal' },
+    { id: 'orderflow', label: 'Order Flow' },
     { id: 'mtf', label: 'Multi-Timeframe' },
     { id: 'calculator', label: 'Position Sizing' },
     { id: 'log', label: 'Signal Log' },
@@ -625,6 +948,8 @@ export default function App() {
                   smcSettings={smcSettings}
                   onSmcSettingsChange={setSmcSettings}
                   activeSignal={activeSignal}
+                  orders={orders}
+                  orderFlow={orderFlow}
                 />
               </div>
 
@@ -640,15 +965,27 @@ export default function App() {
                   onSearchGroundingChange={setUseSearchGrounding}
                   onGenerate={handleGenerateSignal}
                   onSendToCalculator={handleSendToCalculator}
+                  onPlaceOrder={handlePlaceOrderFromSignal}
                 />
               </div>
             </div>
+
+            {(snapshot?.candles.length ?? 0) > 0 && (
+              <InstitutionalAnalysisCard
+                timeframe={timeframe}
+                confluence={institutionalConfluence}
+                orderFlow={orderFlow}
+                onExecuteSetup={handlePlaceOrderFromCalculator}
+                onOpenOrderFlow={() => setActiveTab('orderflow')}
+              />
+            )}
 
             <MultiTimeframeView
               timeframes={snapshot?.timeframes ?? []}
               activeTimeframe={timeframe}
               onSelectTimeframe={(tf) => setTimeframe(tf)}
               onLoadToCalculator={handleLoadTimeframeToCalculator}
+              onPlaceOrder={handlePlaceOrderFromTimeframe}
               compact
             />
 
@@ -662,6 +999,30 @@ export default function App() {
           </div>
         )}
 
+        {activeTab === 'orderflow' && (
+          <OrderFlowView
+            currentPrice={snapshot?.price ?? 0}
+            timeframe={timeframe}
+            candles={snapshot?.candles ?? []}
+            orders={orders}
+            startingBalance={startingBalance}
+            onStartingBalanceChange={setStartingBalance}
+            autoExecuteOrders={autoExecuteOrders}
+            onAutoExecuteOrdersChange={setAutoExecuteOrders}
+            activeSignal={activeSignal}
+            smcSummary={smcOverlay.summary}
+            institutionalConfluence={institutionalConfluence}
+            presetOrder={orderPreset}
+            onClearPreset={() => setOrderPreset(null)}
+            onCreateOrder={handleCreateOrder}
+            onModifyOrder={handleModifyOrder}
+            onCloseOrder={handleCloseOrder}
+            onFillPendingOrder={handleFillPendingOrder}
+            onCancelOrder={handleCancelOrder}
+            onClearClosedOrders={handleClearClosedOrders}
+          />
+        )}
+
         {activeTab === 'mtf' && (
           <MultiTimeframeView
             timeframes={snapshot?.timeframes ?? []}
@@ -671,6 +1032,7 @@ export default function App() {
               setActiveTab('terminal');
             }}
             onLoadToCalculator={handleLoadTimeframeToCalculator}
+            onPlaceOrder={handlePlaceOrderFromTimeframe}
           />
         )}
 
@@ -679,6 +1041,7 @@ export default function App() {
             currentPrice={snapshot?.price ?? 0}
             activeSignal={activeSignal}
             presetLevels={calculatorPreset}
+            onPlaceOrder={handlePlaceOrderFromCalculator}
           />
         )}
 

@@ -6,6 +6,7 @@ interface MultiTimeframeViewProps {
   activeTimeframe: TimeframeKey;
   onSelectTimeframe: (tf: TimeframeKey) => void;
   onLoadToCalculator?: (tf: TimeframeSnapshot) => void;
+  onPlaceOrder?: (tf: TimeframeSnapshot) => void;
   compact?: boolean;
 }
 
@@ -14,15 +15,19 @@ export function MultiTimeframeView({
   activeTimeframe,
   onSelectTimeframe,
   onLoadToCalculator,
+  onPlaceOrder,
   compact = false,
 }: MultiTimeframeViewProps) {
-  const [filterMode, setFilterMode] = useState<'all' | '75plus' | 'ote'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | '75plus' | 'ote' | 'aligned'>('all');
 
   const bullishCount = timeframes.filter((t) => t.smcBias === 'BULLISH').length;
   const bearishCount = timeframes.filter((t) => t.smcBias === 'BEARISH').length;
   const qualifiedCount = timeframes.filter((t) => t.confirmationPct >= 75).length;
   const oteCount = timeframes.filter(
     (t) => t.oteStatus === 'OTE BUY' || t.oteStatus === 'OTE SELL'
+  ).length;
+  const alignedCount = timeframes.filter(
+    (t) => t.combinedBias === 'ALIGNED BULLISH' || t.combinedBias === 'ALIGNED BEARISH'
   ).length;
 
   const consensus =
@@ -37,6 +42,10 @@ export function MultiTimeframeView({
       ? timeframes.filter((t) => t.confirmationPct >= 75)
       : filterMode === 'ote'
       ? timeframes.filter((t) => t.oteStatus === 'OTE BUY' || t.oteStatus === 'OTE SELL')
+      : filterMode === 'aligned'
+      ? timeframes.filter(
+          (t) => t.combinedBias === 'ALIGNED BULLISH' || t.combinedBias === 'ALIGNED BEARISH'
+        )
       : timeframes;
 
   return (
@@ -70,13 +79,13 @@ export function MultiTimeframeView({
             </span>{' '}
             <span className="text-slate-400">·</span>{' '}
             <span className="font-mono tabular-nums">
-              {bullishCount} Bull / {bearishCount} Bear · {qualifiedCount}/{timeframes.length} ≥75% · {oteCount} OTE
+              {bullishCount} Bull / {bearishCount} Bear · {qualifiedCount}/{timeframes.length} ≥75% · {oteCount} OTE · {alignedCount} SMC×Flow
             </span>
           </div>
 
           <div
             role="group"
-            aria-label="Filter setups by confirmation or OTE zone"
+            aria-label="Filter setups by confirmation, OTE zone, or SMC and Flow alignment"
             className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-md border border-slate-200 dark:border-slate-800"
           >
             <button
@@ -112,6 +121,17 @@ export function MultiTimeframeView({
             >
               OTE Buy/Sell
             </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('aligned')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                filterMode === 'aligned'
+                  ? 'bg-amber-600 text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              SMC + Flow
+            </button>
           </div>
         </div>
       </div>
@@ -125,6 +145,8 @@ export function MultiTimeframeView({
           <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
             {filterMode === 'ote'
               ? 'No timeframe is currently inside an OTE Buy or OTE Sell zone'
+              : filterMode === 'aligned'
+              ? 'No timeframe currently has full SMC/ICT and Order Flow alignment'
               : 'No timeframe currently meets the ≥ 75% confirmation threshold'}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -140,6 +162,8 @@ export function MultiTimeframeView({
                 <th className="px-4 font-medium">Direction</th>
                 <th className="px-4 font-medium">Signal</th>
                 <th className="px-4 font-medium">OTE (0.62–0.79)</th>
+                <th className="px-4 font-medium text-right">Flow (Buy% / Δ)</th>
+                <th className="px-4 font-medium">SMC × Flow</th>
                 <th className="px-4 font-medium text-right">Entry Price</th>
                 <th className="px-4 font-medium text-right">Stop Loss</th>
                 <th className="px-4 font-medium text-right">TP1</th>
@@ -208,6 +232,48 @@ export function MultiTimeframeView({
                         <span className="text-slate-400">—</span>
                       )}
                     </td>
+                    <td className="px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                      {typeof tf.buyPressurePct === 'number' && typeof tf.netDelta === 'number' ? (
+                        <span
+                          className={
+                            tf.netDelta > 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : tf.netDelta < 0
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }
+                        >
+                          {tf.buyPressurePct.toFixed(0)}% · {tf.netDelta >= 0 ? '+' : ''}
+                          {tf.netDelta}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+                    <td className="px-4 font-mono tabular-nums whitespace-nowrap">
+                      {tf.combinedBias ? (
+                        <span
+                          className={`font-semibold ${
+                            tf.combinedBias === 'ALIGNED BULLISH'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : tf.combinedBias === 'ALIGNED BEARISH'
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {tf.combinedBias === 'ALIGNED BULLISH'
+                            ? 'BULL'
+                            : tf.combinedBias === 'ALIGNED BEARISH'
+                            ? 'BEAR'
+                            : tf.combinedBias === 'DIVERGENT'
+                            ? 'DIV'
+                            : 'NEUT'}
+                          {typeof tf.combinedScore === 'number' ? ` · ${tf.combinedScore}%` : ''}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
                     <td className="px-4 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
                       ${tf.entryPrice.toFixed(2)}
                     </td>
@@ -247,6 +313,15 @@ export function MultiTimeframeView({
                     )}
                     <td className="px-4 text-right">
                       <div className="inline-flex items-center gap-3">
+                        {onPlaceOrder && (
+                          <button
+                            type="button"
+                            onClick={() => onPlaceOrder(tf)}
+                            className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap shrink-0"
+                          >
+                            Order
+                          </button>
+                        )}
                         {onLoadToCalculator && (
                           <button
                             type="button"

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AISignalResponse } from '../types/market';
+import type { AISignalResponse, OrderPreset } from '../types/market';
 
 export interface CalculatorPreset {
   entry: number;
@@ -12,12 +12,14 @@ interface PositionCalculatorViewProps {
   currentPrice: number;
   activeSignal: AISignalResponse | null;
   presetLevels?: CalculatorPreset | null;
+  onPlaceOrder?: (preset: OrderPreset) => void;
 }
 
 export function PositionCalculatorView({
   currentPrice,
   activeSignal,
   presetLevels,
+  onPlaceOrder,
 }: PositionCalculatorViewProps) {
   const [balance, setBalance] = useState<string>('25000');
   const [riskPct, setRiskPct] = useState<string>('1.0');
@@ -202,7 +204,7 @@ export function PositionCalculatorView({
 
       {/* Right Sizing Outputs */}
       <div className="lg:col-span-7 border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] rounded-lg overflow-hidden flex flex-col">
-        <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
               Recommended Lot Allocation
@@ -211,10 +213,32 @@ export function PositionCalculatorView({
               Direction: {direction} · Stop Distance ${stopDistance.toFixed(2)}/oz ({Math.round(stopDistance * 10)} pips)
             </p>
           </div>
-          <div className="text-right">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Standard Lots</div>
-            <div className="text-2xl font-mono font-bold tabular-nums text-amber-600 dark:text-amber-400">
-              {standardLots.toFixed(2)}
+          <div className="flex items-center gap-4">
+            {onPlaceOrder && stopDistance > 0 && entryNum > 0 && slNum > 0 && entryNum !== slNum && (
+              <button
+                type="button"
+                onClick={() =>
+                  onPlaceOrder({
+                    side: entryNum > slNum ? 'BUY' : 'SELL',
+                    entryPrice: entryNum,
+                    stopLoss: slNum,
+                    takeProfit: tpNum > 0 ? tpNum : 0,
+                    lots: Math.max(0.01, Math.min(100, Number(standardLots.toFixed(2)))),
+                    sourceLabel: presetLevels?.label
+                      ? `Sized (${presetLevels.label})`
+                      : 'Position Sizing',
+                  })
+                }
+                className="px-3.5 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                Place Order ({Math.max(0.01, Number(standardLots.toFixed(2))).toFixed(2)} Lots)
+              </button>
+            )}
+            <div className="text-right">
+              <div className="text-xs text-slate-500 dark:text-slate-400">Standard Lots</div>
+              <div className="text-2xl font-mono font-bold tabular-nums text-amber-600 dark:text-amber-400">
+                {standardLots.toFixed(2)}
+              </div>
             </div>
           </div>
         </div>

@@ -1,4 +1,4 @@
-import { Calculator, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
+import { ArrowUpRight, Calculator, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import type { AISignalResponse, RiskProfile, SignalBias, TimeframeKey } from '../types/market';
 
 interface SignalPanelProps {
@@ -12,6 +12,7 @@ interface SignalPanelProps {
   onSearchGroundingChange: (enabled: boolean) => void;
   onGenerate: () => void;
   onSendToCalculator: (signal: AISignalResponse) => void;
+  onPlaceOrder?: (signal: AISignalResponse) => void;
 }
 
 const RISK_PROFILES: RiskProfile[] = ['Conservative', 'Balanced', 'Aggressive'];
@@ -40,6 +41,7 @@ export function SignalPanel({
   onSearchGroundingChange,
   onGenerate,
   onSendToCalculator,
+  onPlaceOrder,
 }: SignalPanelProps) {
   return (
     <aside
@@ -191,18 +193,30 @@ export function SignalPanel({
 
             {/* Execution Levels */}
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                   Execution Parameters
                 </h3>
-                <button
-                  type="button"
-                  onClick={() => onSendToCalculator(signal)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 rounded"
-                >
-                  <Calculator className="w-3.5 h-3.5" aria-hidden="true" />
-                  Size Position
-                </button>
+                <div className="flex items-center gap-3">
+                  {onPlaceOrder && signal.bias !== 'NEUTRAL' && (
+                    <button
+                      type="button"
+                      onClick={() => onPlaceOrder(signal)}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 rounded"
+                    >
+                      <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      Place Order
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onSendToCalculator(signal)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 rounded"
+                  >
+                    <Calculator className="w-3.5 h-3.5" aria-hidden="true" />
+                    Size Position
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-px bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden">
